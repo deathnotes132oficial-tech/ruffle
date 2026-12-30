@@ -1,21 +1,22 @@
 //! flash.display.BitmapData object
 
 use super::matrix::object_to_matrix;
+use crate::avm_error;
 use crate::avm1::globals::bitmap_filter;
 use crate::avm1::globals::color_transform::ColorTransformObject;
 use crate::avm1::globals::movie_clip::object_to_rectangle;
 use crate::avm1::object::NativeObject;
 use crate::avm1::parameters::{ParametersExt, UndefinedAs};
 use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
-use crate::avm1::{Activation, Attribute, Error, Object, Value};
+use crate::avm1::{Activation, Error, Object, Value};
 use crate::bitmap::bitmap_data::BitmapData;
 use crate::bitmap::bitmap_data::{BitmapDataDrawError, IBitmapDrawable};
 use crate::bitmap::bitmap_data::{ChannelOptions, ThresholdOperation};
 use crate::bitmap::{is_size_valid, operations};
 use crate::character::Character;
 use crate::display_object::DisplayObject;
-use crate::swf::BlendMode;
-use crate::{avm_error, avm1_stub};
+use crate::swf::{BlendMode, Rectangle};
+use num_traits::ToPrimitive;
 use ruffle_macros::istr;
 use ruffle_render::transform::Transform;
 
@@ -78,21 +79,11 @@ fn new_bitmap_data<'gc>(
     bitmap_data: BitmapData<'gc>,
     activation: &mut Activation<'_, 'gc>,
 ) -> Object<'gc> {
-    let gc_context = activation.gc();
-
-    let object = Object::new_without_proto(gc_context);
-    // Set `__proto__` manually since `Object::new()` doesn't support primitive prototypes.
-    // TODO: Pass `proto` to `Object::new()` once possible.
-    if let Some(proto) = proto {
-        object.define_value(
-            gc_context,
-            istr!("__proto__"),
-            proto,
-            Attribute::DONT_ENUM | Attribute::DONT_DELETE,
-        );
-    }
-    object.set_native(gc_context, NativeObject::BitmapData(bitmap_data));
-    object
+    Object::new_with_native(
+        activation.strings(),
+        proto,
+        NativeObject::BitmapData(bitmap_data),
+    )
 }
 
 fn constructor<'gc>(
@@ -527,7 +518,10 @@ fn draw<'gc>(
 
     let mut blend_mode = BlendMode::Normal;
     if let Some(value) = args.get(3) {
-        if let Some(mode) = value.as_blend_mode() {
+        if let Some(mode) = value
+            .as_blend_mode(activation.context.player_version)
+            .and_then(|mode| mode.try_into().ok())
+        {
             blend_mode = mode;
         } else {
             tracing::error!("Unknown blend mode {value:?}");
@@ -669,14 +663,89 @@ fn apply_filter<'gc>(
 fn generate_filter_rect<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Object<'gc>,
-    _args: &[Value<'gc>],
+    args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let BitmapDataResult::Valid(_bitmap_data) = get_bitmap_data(this) else {
+    if args.len() < 2 {
+        return Ok((-1).into());
+    }
+
+    let BitmapDataResult::Valid(bitmap_data) = get_bitmap_data(this) else {
         return Ok((-1).into());
     };
 
-    avm1_stub!(activation, "BitmapData", "generateFilterRect");
-    Ok(Value::Undefined)
+    let source_rect = args.get_object(activation, 0)?;
+    let Some(source_rect) = filter_source_rect(activation, source_rect)? else {
+        return Ok((-1).into());
+    };
+
+    let filter_object = args.get_object(activation, 1)?;
+    let Some(filter) = bitmap_filter::avm1_to_filter(filter_object, activation.context) else {
+        return Ok((-2).into());
+    };
+
+    let displacement_map = match filter_object.native() {
+        NativeObject::DisplacementMapFilter(map_filter) => map_filter.map_bitmap_data(),
+        _ => None,
+    };
+    let rect = operations::generate_filter_rect(
+        activation.context.renderer,
+        bitmap_data.width(),
+        bitmap_data.height(),
+        source_rect,
+        &filter,
+        displacement_map,
+    );
+
+    let rect = activation.instantiate_class_fast(
+        [istr!("flash"), istr!("geom"), istr!("Rectangle")],
+        &[
+            rect.x_min.into(),
+            rect.y_min.into(),
+            rect.x_max.wrapping_sub(rect.x_min).into(),
+            rect.y_max.wrapping_sub(rect.y_min).into(),
+        ],
+    )?;
+
+    Ok(rect.unwrap_or_else(|| (-1).into()))
+}
+
+/// Reads the source rectangle of `BitmapData.generateFilterRect` in whole
+/// pixels. Flash Player only reads properties of the object itself, truncates
+/// the position and then the position plus the size, and treats NaN, infinite
+/// and out-of-range values as `i32::MIN`.
+fn filter_source_rect<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    object: Object<'gc>,
+) -> Result<Option<Rectangle<i32>>, Error<'gc>> {
+    let names = [istr!("x"), istr!("y"), istr!("width"), istr!("height")];
+
+    if !names
+        .iter()
+        .all(|&name| object.has_own_property(activation, name))
+    {
+        return Ok(None);
+    }
+
+    let mut values = [0.0; 4];
+
+    for (value, name) in values.iter_mut().zip(names) {
+        *value = object.get(name, activation)?.coerce_to_f64(activation)?;
+    }
+
+    let [x, y, width, height] = values;
+    let x_min = truncate_to_i32(x);
+    let y_min = truncate_to_i32(y);
+
+    Ok(Some(Rectangle {
+        x_min,
+        x_max: truncate_to_i32(f64::from(x_min) + width),
+        y_min,
+        y_max: truncate_to_i32(f64::from(y_min) + height),
+    }))
+}
+
+fn truncate_to_i32(value: f64) -> i32 {
+    value.to_i32().unwrap_or(i32::MIN)
 }
 
 fn color_transform<'gc>(
@@ -848,7 +917,10 @@ fn hit_test<'gc>(
         } else {
             (0, 0)
         };
-        let second_threshold = args.get_i32(activation, 4)?.clamp(0, u8::MAX.into()) as u8;
+        let second_threshold = args
+            .try_get_i32(activation, 4, UndefinedAs::Some)?
+            .unwrap_or(1)
+            .clamp(0, u8::MAX.into()) as u8;
 
         let result = operations::hit_test_bitmapdata(
             activation.context.renderer,
@@ -942,15 +1014,14 @@ fn copy_pixels<'gc>(
         .get(istr!("y"), activation)?
         .coerce_to_f64(activation)? as i32;
 
-    let merge_alpha = if args.len() >= 6 {
-        Some(args.get_bool(activation, 5))
-    } else {
-        None
-    };
+    let merge_alpha = args.get_bool(activation, 5);
 
     // TODO: This needs testing, the method seems to do _something_ with a disposed BMD
     // It doesn't error out, but it's also not taking the regular `copy_pixels` path...
-    if let BitmapDataResult::Valid(alpha_bitmap) = get_bitmap_data(args.get_object(activation, 3)?)
+    // The alpha bitmap is ignored when `alphaPoint` is omitted.
+    if args.len() >= 5
+        && let BitmapDataResult::Valid(alpha_bitmap) =
+            get_bitmap_data(args.get_object(activation, 3)?)
     {
         let alpha_point = args.get_object(activation, 4)?;
 
@@ -970,7 +1041,7 @@ fn copy_pixels<'gc>(
             (dest_x, dest_y),
             alpha_bitmap,
             (alpha_x, alpha_y),
-            merge_alpha.unwrap_or(true),
+            merge_alpha,
         );
     } else {
         operations::copy_pixels(
@@ -979,9 +1050,7 @@ fn copy_pixels<'gc>(
             src_bitmap,
             (src_min_x, src_min_y, src_width, src_height),
             (dest_x, dest_y),
-            // Despite what the docs claim, mergeAlpa appears to be treated as 'false'
-            // when no 'alphaBitmap' is specified (e.g. only 3 args are passed)
-            merge_alpha.unwrap_or(false),
+            merge_alpha,
         );
     }
 
@@ -1077,13 +1146,12 @@ fn palette_map<'gc>(
         .coerce_to_f64(activation)? as i32;
 
     let mut get_channel = |index: usize, shift: usize| -> Result<[u32; 256], Error<'gc>> {
-        let arg = args.get(index).unwrap_or(&Value::Null);
+        let arg = args.get(index).and_then(|v| v.as_object_ignoring_clip());
         let mut array = [0_u32; 256];
         for (i, item) in array.iter_mut().enumerate() {
-            *item = if let Value::Object(arg) = arg {
+            *item = if let Some(arg) = arg {
                 arg.get_element(activation, i as i32)
                     .coerce_to_u32(activation)?
-                    & 0xFF
             } else {
                 // This is an "identity mapping", fulfilling the part of the spec that
                 // says that channels which have no array provided are simply copied.

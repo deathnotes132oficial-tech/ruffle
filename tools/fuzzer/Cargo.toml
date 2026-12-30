@@ -5,14 +5,15 @@ edition.workspace = true
 homepage.workspace = true
 license.workspace = true
 repository.workspace = true
+rust-version.workspace = true
 version.workspace = true
 
 [lints]
 workspace = true
 
 [dependencies]
+anyhow = { workspace = true }
 clap = { workspace = true }
 humantime = "2.2.0"
 toml = { workspace = true }
 walkdir = { workspace = true }
-anyhow = { workspace = true }

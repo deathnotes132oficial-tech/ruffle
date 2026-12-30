@@ -82,7 +82,7 @@ fn test(
             let right_pretty = PrettyString(expected_output);
             let comparison = Comparison::new(&left_pretty, &right_pretty);
 
-            anyhow!("{}\n\n{}\n", err, comparison)
+            anyhow!("{err}\n\n{comparison}\n")
         };
 
         if actual_output.lines().count() != expected_output.lines().count() {
@@ -92,6 +92,9 @@ fn test(
                 actual_output.lines().count()
             ));
         }
+
+        // Compiling regexes is expensive, so do it only once.
+        let number_patterns = approx.number_patterns();
 
         for (line_number, (actual, expected)) in actual_output
             .lines()
@@ -117,7 +120,7 @@ fn test(
                 let mut found = false;
 
                 // Check each of the user-provided regexes for a match
-                for pattern in approx.number_patterns() {
+                for pattern in &number_patterns {
                     if let (Some(actual_captures), Some(expected_captures)) =
                         (pattern.captures(actual), pattern.captures(expected))
                     {
@@ -207,9 +210,8 @@ fn assert_text_matches(ruffle: &str, expected: &str, expected_name: &str) -> any
         Err(anyhow!(
             "assertion failed: `(ruffle_actual == {expected_name})`\
                        \n\
-                       \n{}\
+                       \n{comparison}\
                        \n",
-            comparison
         ))
     } else {
         Ok(())

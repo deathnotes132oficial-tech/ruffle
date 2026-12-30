@@ -1,8 +1,9 @@
 use crate::backends::{FontRendererKind, TestAudioBackend};
 use crate::environment::{Environment, RenderInterface};
 use crate::options::RenderOptions;
+use ruffle_core::config::NetworkingAccessMode;
 use ruffle_core::tag_utils::SwfMovieData;
-use ruffle_core::{PlayerBuilder, PlayerMode, PlayerRuntime};
+use ruffle_core::{EmulatedPlatform, PlayerBuilder, PlayerMode, PlayerRuntime};
 use ruffle_render::backend::{RenderBackend, ViewportDimensions};
 use serde::Deserialize;
 use std::time::Duration;
@@ -18,6 +19,8 @@ pub struct PlayerOptions {
     runtime: PlayerRuntime,
     version: Option<u8>,
     mode: Option<PlayerMode>,
+    platform: Option<EmulatedPlatform>,
+    allow_networking: Option<NetworkingAccessMode>,
     with_default_font: bool,
     device_font_renderer: FontRendererKind,
 }
@@ -39,9 +42,15 @@ impl PlayerOptions {
         player_builder = player_builder
             .with_player_runtime(self.runtime)
             .with_player_version(self.version)
+            .with_allow_networking(self.allow_networking.unwrap_or(NetworkingAccessMode::All))
             // Assume flashplayerdebugger is used in tests
             .with_player_mode(self.mode.unwrap_or(PlayerMode::Debug))
             .with_default_font(self.with_default_font);
+
+        // An unset platform means it's unknown, so keep the player's default.
+        if let Some(platform) = self.platform {
+            player_builder = player_builder.with_platform(platform);
+        }
 
         if self.with_video {
             #[cfg(feature = "ruffle_video_external")]
@@ -53,7 +62,7 @@ impl PlayerOptions {
                     backend::ExternalVideoBackend, decoder::openh264::OpenH264Codec,
                 };
                 let openh264 = OpenH264Codec::load(directory)
-                    .map_err(|e| anyhow::anyhow!("Couldn't load OpenH264: {}", e))?;
+                    .map_err(|e| anyhow::anyhow!("Couldn't load OpenH264: {e}"))?;
 
                 player_builder =
                     player_builder.with_video(ExternalVideoBackend::new_with_openh264(openh264));
@@ -110,5 +119,9 @@ impl PlayerOptions {
 
     pub fn version(&self) -> Option<u8> {
         self.version
+    }
+
+    pub fn platform(&self) -> Option<EmulatedPlatform> {
+        self.platform
     }
 }

@@ -1,0 +1,12 @@
+Swf(
+    version: 7,
+    tags: [
+        ImportAssets(
+            url: "assets.swf",
+            assets: [(character: 1, name: "clip")],
+        ),
+        PlaceObject2(depth: 1, character: 1),
+        ShowFrame,
+        End,
+    ],
+)

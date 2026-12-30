@@ -1,7 +1,10 @@
-use crate::avm1::amf::{deserialize_value, serialize};
+use crate::avm1::amf::{
+    Amf0ReferenceCache, DeserializationContext, SerializationContext, deserialize_value,
+    serialize_with_context_and_deferred_errors,
+};
 use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
 use crate::avm1::{
-    Activation, ActivationIdentifier, Error, ExecutionReason, NativeObject, Object, Value,
+    Activation, ActivationIdentifier, Avm1, Error, ExecutionReason, NativeObject, Object, Value,
 };
 use crate::avm1_stub;
 use crate::context::UpdateContext;
@@ -14,8 +17,6 @@ use gc_arena::{Collect, Gc};
 use ruffle_macros::istr;
 use ruffle_wstr::WStr;
 use std::cell::Cell;
-use std::collections::BTreeMap;
-use std::rc::Rc;
 
 #[derive(Clone, Debug, Collect)]
 #[collect(require_static)]
@@ -117,20 +118,35 @@ impl<'gc> NetConnection<'gc> {
             ResponderCallback::Result => istr!("onResult"),
             ResponderCallback::Status => istr!("onStatus"),
         };
-        let reader = flash_lso::read::Reader::default();
-        let mut reference_cache = BTreeMap::default();
+        let mut reference_cache = Amf0ReferenceCache::default();
+        let mut deferred_dates = Vec::new();
         let value = deserialize_value(
             &mut activation,
             message,
-            &reader.amf0_decoder,
             &mut reference_cache,
+            DeserializationContext::NetConnection,
+            &mut deferred_dates,
+            None,
         );
-        responder.call_method(
+        let callback_result = responder.call_method(
             method_name,
             &[value],
             &mut activation,
             ExecutionReason::Special,
-        )?;
+        );
+        if let Err(error) = callback_result {
+            Avm1::handle_error(&mut activation, error);
+            return Ok(());
+        }
+
+        // Flash initializes script-defined Date objects after the responder
+        // callback returns successfully.
+        for date in deferred_dates.into_iter().rev() {
+            if let Err(error) = date.initialize(&mut activation) {
+                Avm1::handle_deferred_date_constructor_error(&mut activation, error);
+                break;
+            }
+        }
         Ok(())
     }
 }
@@ -180,8 +196,7 @@ fn is_connected<'gc>(
     if let Some(net_connection) = NetConnection::cast(this.into()) {
         return Ok(net_connection
             .handle()
-            .map(|handle| activation.context.net_connections.is_connected(handle))
-            .unwrap_or_default()
+            .is_some_and(|handle| activation.context.net_connections.is_connected(handle))
             .into());
     }
     Ok(Value::Undefined)
@@ -241,7 +256,13 @@ fn add_header<'gc>(
         .unwrap_or(&Value::Bool(true))
         .as_bool(activation.swf_version());
 
-    let value = serialize(activation, *args.get(2).unwrap_or(&Value::Null));
+    let mut serialization_error = None;
+    let value = serialize_with_context_and_deferred_errors(
+        activation,
+        *args.get(2).unwrap_or(&Value::Null),
+        SerializationContext::NetConnection,
+        &mut serialization_error,
+    );
 
     if let Some(handle) = net_connection.handle() {
         activation.context.net_connections.set_header(
@@ -249,11 +270,14 @@ fn add_header<'gc>(
             Header {
                 name: name.to_string(),
                 must_understand,
-                value: Rc::new(value),
+                value,
             },
         );
     }
 
+    if let Some(error) = serialization_error {
+        return Err(error);
+    }
     Ok(Value::Undefined)
 }
 
@@ -271,10 +295,16 @@ fn call<'gc>(
         .unwrap_or(&Value::Undefined)
         .coerce_to_string(activation)?;
     let mut arguments = Vec::new();
+    let mut serialization_error = None;
 
     if args.len() > 2 {
         for arg in &args[2..] {
-            arguments.push(Rc::new(serialize(activation, *arg)));
+            arguments.push(serialize_with_context_and_deferred_errors(
+                activation,
+                *arg,
+                SerializationContext::NetConnection,
+                &mut serialization_error,
+            ));
         }
     }
 
@@ -285,7 +315,10 @@ fn call<'gc>(
                 activation.context,
                 handle,
                 command.to_string(),
-                AMFValue::StrictArray(ObjectId::INVALID, arguments),
+                AMFValue::StrictArray {
+                    id: ObjectId::INVALID,
+                    values: arguments,
+                },
                 responder,
             );
         } else {
@@ -293,11 +326,17 @@ fn call<'gc>(
                 activation.context,
                 handle,
                 command.to_string(),
-                AMFValue::StrictArray(ObjectId::INVALID, arguments),
+                AMFValue::StrictArray {
+                    id: ObjectId::INVALID,
+                    values: arguments,
+                },
             );
         }
     }
 
+    if let Some(error) = serialization_error {
+        return Err(error);
+    }
     Ok(Value::Undefined)
 }
 

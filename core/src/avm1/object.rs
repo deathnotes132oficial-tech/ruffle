@@ -30,7 +30,7 @@ use crate::display_object::{
 };
 use crate::html::TextFormat;
 use crate::streams::NetStream;
-use crate::string::AvmString;
+use crate::string::{AvmString, WStr};
 use gc_arena::{Collect, Gc, Mutation};
 use ruffle_macros::istr;
 use std::cell::{Cell, RefCell};
@@ -41,6 +41,29 @@ pub mod stage_object;
 pub mod super_object;
 
 pub use script_object::{Object, ObjectHandle, ObjectWeak};
+
+/// Parse a canonical nonnegative AVM1 array index.
+pub(crate) fn parse_canonical_array_index(name: &WStr) -> Option<i32> {
+    let Ok(index) = name.parse::<i32>() else {
+        return None;
+    };
+
+    // A canonical nonnegative decimal index has no sign or leading zero.
+    let is_canonical = match index {
+        0 => name.len() == 1,
+        1.. => name
+            .get(0)
+            .is_some_and(|first| (b'1' as u16..=b'9' as u16).contains(&first)),
+        _ => false,
+    };
+
+    debug_assert_eq!(
+        is_canonical,
+        index >= 0 && name == index.to_string().as_bytes()
+    );
+
+    is_canonical.then_some(index)
+}
 
 #[derive(Copy, Clone, Collect)]
 #[collect(no_drop)]
@@ -289,11 +312,11 @@ impl<'gc> Object<'gc> {
 
         // 'special' method calls appear to skip the `__resolve` fallback logic
         let call_resolve_fn = !matches!(reason, ExecutionReason::Special);
-        let (method, depth) =
-            match search_prototype(Value::Object(self), name, activation, self, call_resolve_fn)? {
-                Some((Value::Object(method), depth)) => (method, depth),
-                _ => return Ok(Value::Undefined),
-            };
+        let Some((Value::Object(method), depth)) =
+            search_prototype(Value::Object(self), name, activation, self, call_resolve_fn)?
+        else {
+            return Ok(Value::Undefined);
+        };
 
         // If the method was found on the object itself, change `depth` as-if
         // the method was found on the object's prototype.
@@ -401,26 +424,6 @@ impl<'gc> Object<'gc> {
             };
         }
         None
-    }
-
-    /// Checks if a property is virtual (a getter/setter) at the level where
-    /// it is defined in the prototype chain.
-    pub fn is_property_virtual(
-        self,
-        activation: &mut Activation<'_, 'gc>,
-        name: AvmString<'gc>,
-    ) -> bool {
-        let mut current_obj = Some(self);
-        while let Some(obj) = current_obj {
-            if obj.has_own_property(activation, name) {
-                return obj.has_own_virtual(activation, name);
-            }
-            current_obj = match obj.proto(activation) {
-                Value::Object(o) => Some(o),
-                _ => None,
-            };
-        }
-        false
     }
 }
 

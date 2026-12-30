@@ -7,6 +7,7 @@ use crate::avm2::method::Method;
 use crate::avm2::multiname::Multiname;
 use crate::avm2::object::{ClassObject, ErrorObject};
 use crate::avm2::value::Value;
+use crate::config::NetworkingAccessMode;
 use crate::error_message;
 use crate::string::{AvmString, WString};
 
@@ -80,20 +81,17 @@ impl<'gc> Error<'gc> {
         let (error, call_stack) = match &*self.0 {
             ErrorData::AvmValue(value, call_stack) => (*value, call_stack),
             ErrorData::AvmError(error) => ((*error).into(), error.call_stack()),
-            ErrorData::RustError(error) => return format!("RustError({:?})", error),
+            ErrorData::RustError(error) => return format!("RustError({error:?})"),
         };
 
         // NOTE: When FP is writing to flashlog, it calls `stringify_error`
         // twice. The first version goes to flashlog; the second version gets
         // displayed. We only stringify once, assuming that most users never
         // enabled logging in FP.
-        let stringified_error = match error.coerce_to_string(activation) {
-            Ok(stringified_error) => stringified_error,
-            Err(_) => {
-                // It's possible that trying to coerce the error to a string
-                // will also throw an error. In that case, print a dummy message
-                return "<failed to display AVM error>".to_string();
-            }
+        let Ok(stringified_error) = error.coerce_to_string(activation) else {
+            // It's possible that trying to coerce the error to a string
+            // will also throw an error. In that case, print a dummy message
+            return "<failed to display AVM error>".to_string();
         };
 
         let mut output = WString::new();
@@ -101,7 +99,7 @@ impl<'gc> Error<'gc> {
         output.push_str(&stringified_error);
         call_stack.display(&mut output);
 
-        format!("{}", output)
+        format!("{output}")
     }
 }
 
@@ -223,7 +221,6 @@ pub enum XmlErrorCode {
     /// Error #1091: XML parser failure: Unterminated CDATA section.
     UnterminatedCData = 1091,
     /// Error #1092: XML parser failure: Unterminated XML declaration.
-    #[allow(unused)]
     UnterminatedXmlDecl = 1092,
     /// Error #1093: XML parser failure: Unterminated DOCTYPE declaration.
     UnterminatedDoctype = 1093,
@@ -297,12 +294,6 @@ make_error_fn!(make_error_1002, 1002, range_error);
 #[cold]
 pub fn make_error_1003<'gc>(activation: &mut Activation<'_, 'gc>, radix: i32) -> Error<'gc> {
     make_error!(range_error(activation, error_message!(1003, radix), 1003))
-}
-
-#[inline(never)]
-#[cold]
-pub fn make_error_1005<'gc>(activation: &mut Activation<'_, 'gc>, length: f64) -> Error<'gc> {
-    make_error!(range_error(activation, error_message!(1005, length), 1005))
 }
 
 #[inline(never)]
@@ -922,6 +913,7 @@ make_error_fn!(make_error_1131, 1131, type_error);
 make_error_fn!(make_error_1132, 1132, syntax_error);
 make_error_fn!(make_error_1504, 1504, error);
 make_error_fn!(make_error_1506, 1506, range_error);
+make_error_fn!(make_error_1511, 1511, illegal_operation_error);
 
 #[inline(never)]
 #[cold]
@@ -1106,6 +1098,7 @@ pub fn make_error_2085<'gc>(activation: &mut Activation<'_, 'gc>, param_name: &s
     ))
 }
 
+make_error_fn!(make_error_2094, 2094, error);
 make_error_fn!(make_error_2097, 2097, argument_error);
 make_error_fn!(make_error_2099, 2099, error);
 
@@ -1125,6 +1118,7 @@ pub fn make_error_2109<'gc>(
 
 make_error_fn!(make_error_2126, 2126, argument_error);
 make_error_fn!(make_error_2130, 2130, error);
+make_error_fn!(make_error_2134, 2134, error);
 
 #[inline(never)]
 #[cold]
@@ -1132,6 +1126,35 @@ pub fn make_error_2136<'gc>(activation: &mut Activation<'_, 'gc>) -> Error<'gc> 
     let movie = activation.caller_movie_or_root();
     let url = movie.url();
     make_error!(error(activation, error_message!(2136, url), 2136))
+}
+
+#[inline(never)]
+#[cold]
+pub fn make_error_2146<'gc>(activation: &mut Activation<'_, 'gc>, method: &str) -> Error<'gc> {
+    let swf_url = activation.caller_movie_or_root().url().to_string();
+    let value = match activation.context.allow_networking {
+        NetworkingAccessMode::Internal => "internal",
+        NetworkingAccessMode::None => "none",
+        NetworkingAccessMode::All => unreachable!(),
+    };
+    make_error!(security_error(
+        activation,
+        error_message!(2146, swf_url, method, value),
+        2146
+    ))
+}
+
+#[inline(never)]
+#[cold]
+pub fn make_error_2149<'gc>(activation: &mut Activation<'_, 'gc>) -> Error<'gc> {
+    let movie = activation.caller_movie_or_root();
+    let page_url = activation.context.page_url.clone().unwrap_or_default();
+    // TODO: Use the actual allowScriptAccess value.
+    make_error!(security_error(
+        activation,
+        error_message!(2149, movie.url(), page_url, "always"),
+        2149
+    ))
 }
 
 make_error_fn!(make_error_2150, 2150, argument_error);
@@ -1188,6 +1211,8 @@ pub fn make_error_2187<'gc>(
 make_error_fn!(make_error_3669, 3669, error);
 make_error_fn!(make_error_3670, 3670, argument_error);
 make_error_fn!(make_error_3671, 3671, argument_error);
+make_error_fn!(make_error_3692, 3692, error);
+make_error_fn!(make_error_3699, 3699, error);
 
 // This isn't used if the `jpegxr` feature is disabled, see
 // `globals::flash::display3D::textures::atf_jpegxr`
@@ -1207,6 +1232,7 @@ make_error_fn!(
     argument_error
 );
 
+make_error_fn!(make_error_3732, 3732, illegal_operation_error);
 make_error_fn!(make_error_3771, 3771, argument_error);
 make_error_fn!(make_error_3772, 3772, argument_error);
 make_error_fn!(make_error_3773, 3773, argument_error);

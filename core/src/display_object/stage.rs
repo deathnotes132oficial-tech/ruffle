@@ -9,13 +9,12 @@ use crate::avm2::{
 use crate::backend::ui::MouseCursor;
 use crate::config::Letterbox;
 use crate::context::{RenderContext, UpdateContext};
-use crate::display_object::container::ChildContainer;
+use crate::display_object::container::{ChildContainer, TDisplayObjectContainer};
 use crate::display_object::interactive::{InteractiveObjectBase, TInteractiveObject};
-use crate::display_object::{BoundsMode, DisplayObjectBase};
+use crate::display_object::{BoundsMode, DisplayObject, DisplayObjectBase, TDisplayObject};
 use crate::events::{ClipEvent, ClipEventResult};
 use crate::focus_tracker::FocusTracker;
 use crate::frame_lifecycle::broadcast_frame_entered;
-use crate::prelude::*;
 use crate::string::{FromWStr, WStr};
 use crate::tag_utils::SwfMovie;
 use crate::vminterface::Instantiator;
@@ -23,15 +22,17 @@ use bitflags::bitflags;
 use gc_arena::barrier::unlock;
 use gc_arena::{Collect, Gc, Lock, Mutation, RefLock};
 use ruffle_common::utils::HasPrefixField;
-use ruffle_macros::istr;
+use ruffle_macros::{Avm2Enum, istr};
 use ruffle_render::backend::ViewportDimensions;
 use ruffle_render::commands::CommandHandler;
+use ruffle_render::matrix::Matrix;
 use ruffle_render::perspective_projection::PerspectiveProjection;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::transform::Transform;
 use std::cell::{Cell, Ref, RefMut};
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
+use swf::{CharacterId, Color, Rectangle, Twips};
 
 /// The Stage is the root of the display object hierarchy. It contains all AVM1
 /// levels as well as AVM2 movies.
@@ -954,22 +955,26 @@ pub struct ParseEnumError;
 /// The scale mode of a stage.
 /// This controls the behavior when the player viewport size differs from the SWF size.
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Avm2Enum)]
 pub enum StageScaleMode {
     /// The movie will be stretched to fit the container.
+    #[avm2_variant("exactFit")]
     ExactFit,
 
     /// The movie will maintain its aspect ratio, but will be cropped.
+    #[avm2_variant("noBorder")]
     NoBorder,
 
     /// The movie is not scaled to fit the container.
     /// With this scale mode, `Stage.stageWidth` and `stageHeight` will return the dimensions of the container.
     /// SWF content uses this scale mode to resize dynamically and create responsive layouts.
+    #[avm2_variant("noScale")]
     NoScale,
 
     /// The movie will scale to fill the container and maintain its aspect ratio, but will be letterboxed.
     /// This is the default scale mode.
     #[default]
+    #[avm2_variant("showAll")]
     ShowAll,
 }
 
@@ -1031,18 +1036,21 @@ impl StageScaleMode {
 
 /// The scale mode of a stage.
 /// This controls the behavior when the player viewport size differs from the SWF size.
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Avm2Enum)]
 pub enum StageDisplayState {
     /// Sets AIR application or content in Flash Player to expand the stage over the user's entire screen.
     /// Keyboard input is disabled, with the exception of a limited set of non-printing keys.
+    #[avm2_variant("fullScreen")]
     FullScreen,
 
     /// Sets the application to expand the stage over the user's entire screen, with keyboard input allowed.
     /// (Available in AIR and Flash Player, beginning with Flash Player 11.3.)
+    #[avm2_variant("fullScreenInteractive")]
     FullScreenInteractive,
 
     /// Sets the stage back to the standard stage display mode.
     #[default]
+    #[avm2_variant("normal")]
     Normal,
 }
 
@@ -1069,22 +1077,6 @@ impl FromStr for StageDisplayState {
             _ => return Err(ParseEnumError),
         };
         Ok(display_state)
-    }
-}
-
-impl FromWStr for StageDisplayState {
-    type Err = ParseEnumError;
-
-    fn from_wstr(s: &WStr) -> Result<Self, Self::Err> {
-        if s.eq_ignore_case(WStr::from_units(b"fullscreen")) {
-            Ok(StageDisplayState::FullScreen)
-        } else if s.eq_ignore_case(WStr::from_units(b"fullscreeninteractive")) {
-            Ok(StageDisplayState::FullScreenInteractive)
-        } else if s.eq_ignore_case(WStr::from_units(b"normal")) {
-            Ok(StageDisplayState::Normal)
-        } else {
-            Err(ParseEnumError)
-        }
     }
 }
 

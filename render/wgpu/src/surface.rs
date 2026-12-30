@@ -1,17 +1,23 @@
+pub mod buffers;
+mod chunk;
 mod commands;
+pub mod mask;
 pub mod target;
 
 use crate::backend::RenderTargetMode;
 use crate::blend::ComplexBlend;
 use crate::buffer_pool::TexturePool;
-use crate::dynamic_transforms::DynamicTransforms;
 use crate::filters::FilterSource;
 use crate::mesh::Mesh;
 use crate::pixel_bender::{ShaderMode, run_pixelbender_shader_impl};
-use crate::surface::commands::{Chunk, ChunkState, CommandRenderer, EarlyDraw, chunk_blends};
+use crate::surface::buffers::ChunkBuffers;
+pub use crate::surface::commands::LayerRef;
+use crate::surface::commands::{EarlyDraw, chunk_blends};
+pub use crate::surface::commands::{layer_flush, set_layer_flush}; // skua #17
 use crate::utils::run_copy_pipeline;
 use crate::utils::supported_sample_count;
-use crate::{Descriptors, MaskState, Pipelines};
+use crate::{Descriptors, Pipelines};
+use chunk::{Chunk, CommandRenderer};
 use ruffle_render::commands::CommandList;
 use ruffle_render::pixel_bender_support::{ImageInputTexture, PixelBenderShaderArgument};
 use ruffle_render::quality::StageQuality;
@@ -20,10 +26,8 @@ use target::CommandTarget;
 use tracing::instrument;
 use wgpu_profiler::Scope;
 
-pub use crate::surface::commands::LayerRef;
-pub use crate::surface::commands::{layer_flush, set_layer_flush}; // skua #17
-
-use self::commands::ChunkBlendMode;
+use crate::surface::mask::MaskState;
+use chunk::ChunkBlendMode;
 
 #[derive(Debug)]
 pub struct Surface {
@@ -71,7 +75,7 @@ impl Surface {
         render_target_mode: RenderTargetMode,
         descriptors: &'global Descriptors,
         staging_belt: &'global mut wgpu::util::StagingBelt,
-        dynamic_transforms: &'global DynamicTransforms,
+        chunk_buffers: &'global mut ChunkBuffers,
         draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
         meshes: &'global Vec<Mesh>,
         commands: CommandList,
@@ -84,7 +88,7 @@ impl Surface {
             meshes,
             commands,
             staging_belt,
-            dynamic_transforms,
+            chunk_buffers,
             draw_encoder,
             layer,
             texture_pool,
@@ -95,7 +99,6 @@ impl Surface {
             self.format,
             frame_view,
             target.color_view(),
-            target.globals(),
             1,
             draw_encoder,
         );
@@ -110,7 +113,7 @@ impl Surface {
         meshes: &'encoder Vec<Mesh>,
         commands: CommandList,
         staging_belt: &'encoder mut wgpu::util::StagingBelt,
-        dynamic_transforms: &'encoder DynamicTransforms,
+        chunk_buffers: &'encoder mut ChunkBuffers,
         draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
         nearest_layer: LayerRef<'encoder>,
         texture_pool: &'encoder mut TexturePool,
@@ -125,15 +128,12 @@ impl Surface {
             draw_encoder,
         );
 
-        let mut state = ChunkState {
-            num_masks: 0,
-            mask_state: MaskState::NoMask,
-        };
+        let mut mask_state = MaskState::empty();
         let chunks = chunk_blends(
             commands,
             descriptors,
             staging_belt,
-            dynamic_transforms,
+            chunk_buffers,
             draw_encoder,
             meshes,
             self.quality,
@@ -150,7 +150,7 @@ impl Surface {
             (!matches!(nearest_layer, LayerRef::Current)).then_some(EarlyDraw {
                 surface: self,
                 target: &target,
-                state: &mut state,
+                mask_state: &mut mask_state,
                 nearest_layer,
             }),
         );
@@ -159,11 +159,11 @@ impl Surface {
             self.draw_chunk(
                 chunk,
                 &target,
-                &mut state,
+                &mut mask_state,
                 nearest_layer,
                 descriptors,
                 staging_belt,
-                dynamic_transforms,
+                chunk_buffers,
                 draw_encoder,
                 texture_pool,
             );
@@ -182,11 +182,11 @@ impl Surface {
         &self,
         chunk: Chunk,
         target: &CommandTarget,
-        state: &mut ChunkState,
+        mask_state: &mut MaskState,
         nearest_layer: LayerRef<'_>,
         descriptors: &'encoder Descriptors,
         staging_belt: &mut wgpu::util::StagingBelt,
-        dynamic_transforms: &'encoder DynamicTransforms,
+        chunk_buffers: &mut ChunkBuffers,
         draw_encoder: &mut Scope<'global, wgpu::CommandEncoder>,
         texture_pool: &mut TexturePool,
     ) {
@@ -196,17 +196,16 @@ impl Surface {
             Chunk::Draw {
                 chunk,
                 needs_stencil,
-                transforms,
-                vertices,
+                chunk_buffer_builder,
             } => {
-                transforms.copy_to(staging_belt, draw_encoder, &dynamic_transforms.buffer);
-                vertices.copy_to(
+                chunk_buffer_builder.copy_to(
                     staging_belt,
+                    &descriptors.device,
                     draw_encoder,
-                    &dynamic_transforms.vertex_buffer,
+                    chunk_buffers,
                 );
                 crate::backend::note_render_pass(); // skua #14
-                let mut render_pass = draw_encoder.scoped_render_pass(
+let mut render_pass = draw_encoder.scoped_render_pass(
                     format!(
                         "Chunked draw calls {}",
                         if needs_stencil {
@@ -226,22 +225,17 @@ impl Surface {
                     },
                 );
                 render_pass.set_bind_group(0, target.globals().bind_group(), &[]);
-                render_pass.set_bind_group(1, &dynamic_transforms.bind_group, &[]);
+                render_pass.set_bind_group(1, &chunk_buffers.bind_group, &[]);
                 let mut renderer = CommandRenderer::new(
                     &self.pipelines,
-                    descriptors,
-                    &dynamic_transforms.vertex_buffer,
-                    state.num_masks,
-                    state.mask_state,
+                    chunk_buffers,
+                    mask_state,
                     needs_stencil,
                 );
 
                 for command in &chunk {
                     renderer.execute(&mut render_pass.scope(command.name()), command);
                 }
-
-                state.num_masks = renderer.num_masks();
-                state.mask_state = renderer.mask_state();
             }
             Chunk::Blend {
                 texture,
@@ -325,7 +319,9 @@ impl Surface {
                                 },
                                 wgpu::BindGroupEntry {
                                     binding: 1,
-                                    resource: wgpu::BindingResource::TextureView(texture.view()),
+                                    resource: wgpu::BindingResource::TextureView(
+                                        texture.view(),
+                                    ),
                                 },
                                 wgpu::BindGroupEntry {
                                     binding: 2,
@@ -337,42 +333,32 @@ impl Surface {
                         });
 
                 crate::backend::note_render_pass(); // skua #14
-                let mut render_pass = draw_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: create_debug_label!(
-                        "Complex blend {:?} {}",
-                        blend_mode,
-                        if needs_stencil {
-                            "(with stencil)"
+let mut render_pass =
+                    draw_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: create_debug_label!(
+                            "Complex blend {:?} {}",
+                            blend_mode,
+                            if needs_stencil {
+                                "(with stencil)"
+                            } else {
+                                "(Stencilless)"
+                            }
+                        )
+                        .as_deref(),
+                        color_attachments: &[target.color_attachments()],
+                        depth_stencil_attachment: if needs_stencil {
+                            target.stencil_attachment(descriptors, texture_pool)
                         } else {
-                            "(Stencilless)"
-                        }
-                    )
-                    .as_deref(),
-                    color_attachments: &[target.color_attachments()],
-                    depth_stencil_attachment: if needs_stencil {
-                        target.stencil_attachment(descriptors, texture_pool)
-                    } else {
-                        None
-                    },
-                    ..Default::default()
-                });
+                            None
+                        },
+                        ..Default::default()
+                    });
                 render_pass.set_bind_group(0, target.globals().bind_group(), &[]);
 
                 if needs_stencil {
-                    match state.mask_state {
-                        MaskState::NoMask => {}
-                        MaskState::DrawMaskStencil => {
-                            render_pass.set_stencil_reference(state.num_masks - 1);
-                        }
-                        MaskState::DrawMaskedContent => {
-                            render_pass.set_stencil_reference(state.num_masks);
-                        }
-                        MaskState::ClearMaskStencil => {
-                            render_pass.set_stencil_reference(state.num_masks);
-                        }
-                    }
+                    mask_state.apply_stencil_reference(&mut render_pass);
                     render_pass.set_pipeline(
-                        self.pipelines.complex_blends[blend_mode].pipeline_for(state.mask_state),
+                        self.pipelines.complex_blends[blend_mode].pipeline_for(mask_state.mode),
                     );
                 } else {
                     render_pass.set_pipeline(
@@ -382,13 +368,19 @@ impl Surface {
 
                 render_pass.set_bind_group(2, &blend_bind_group, &[]);
 
-                render_pass.set_vertex_buffer(0, descriptors.quad.vertices_pos.slice(..));
+                render_pass.set_vertex_buffer(
+                    0,
+                    descriptors
+                        .quad
+                        .vertex_buffer
+                        .slice(descriptors.quad.vertices_pos.clone()),
+                );
                 render_pass.set_index_buffer(
-                    descriptors.quad.indices.slice(..),
+                    descriptors.quad.index_buffer.slice(..),
                     wgpu::IndexFormat::Uint32,
                 );
 
-                render_pass.draw_indexed(0..6, 0, 0..1);
+                render_pass.draw_indexed(descriptors.quad.indices_quad.clone(), 0, 0..1);
             }
         }
     }

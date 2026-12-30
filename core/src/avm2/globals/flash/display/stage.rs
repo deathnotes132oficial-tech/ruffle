@@ -1,5 +1,6 @@
 //! `flash.display.Stage` builtin/prototype
 
+use crate::avm2::Avm2StrRepresentable;
 use crate::avm2::Error;
 use crate::avm2::activation::Activation;
 use crate::avm2::error::make_error_2008;
@@ -10,7 +11,7 @@ use crate::avm2::value::Value;
 use crate::avm2::vector::VectorStorage;
 use crate::avm2_stub_getter;
 use crate::display_object::{
-    StageDisplayState, TDisplayObject, TDisplayObjectContainer, TInteractiveObject,
+    StageDisplayState, StageScaleMode, TDisplayObject, TDisplayObjectContainer, TInteractiveObject,
 };
 use crate::string::{AvmString, WString};
 use swf::Color;
@@ -50,7 +51,10 @@ pub fn set_align<'gc>(
     _this: Value<'gc>,
     args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let align = args.get_string(activation, 0).parse().unwrap_or_default();
+    let align = args
+        .get_string_non_null(activation, 0, "align")?
+        .parse()
+        .unwrap_or_default();
     activation
         .context
         .stage
@@ -144,11 +148,8 @@ pub fn get_display_state<'gc>(
     _this: Value<'gc>,
     _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let display_state = AvmString::new_utf8(
-        activation.gc(),
-        activation.context.stage.display_state().to_string(),
-    );
-    Ok(display_state.into())
+    let display_state = activation.context.stage.display_state();
+    Ok(display_state.as_avm2_str(activation).into())
 }
 
 /// Implement `displayState`'s setter
@@ -157,19 +158,20 @@ pub fn set_display_state<'gc>(
     _this: Value<'gc>,
     args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if let Ok(mut display_state) = args.get_string(activation, 0).parse() {
-        // It's not entirely clear why when setting to FullScreen, desktop flash player at least will
-        // set its value to FullScreenInteractive. Overriding until flash logic is clearer.
-        if display_state == StageDisplayState::FullScreen {
-            display_state = StageDisplayState::FullScreenInteractive;
-        }
-        activation
-            .context
-            .stage
-            .set_display_state(activation.context, display_state);
-    } else {
+    let display_state = args.get_string_non_null(activation, 0, "displayState")?;
+    let Some(mut display_state) = StageDisplayState::from_avm2_str(&display_state) else {
         return Err(make_error_2008(activation, "displayState"));
+    };
+
+    // It's not entirely clear why when setting to FullScreen, desktop flash player at least will
+    // set its value to FullScreenInteractive. Overriding until flash logic is clearer.
+    if display_state == StageDisplayState::FullScreen {
+        display_state = StageDisplayState::FullScreenInteractive;
     }
+    activation
+        .context
+        .stage
+        .set_display_state(activation.context, display_state);
     Ok(Value::Undefined)
 }
 
@@ -265,11 +267,8 @@ pub fn get_scale_mode<'gc>(
     _this: Value<'gc>,
     _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let scale_mode = AvmString::new_utf8(
-        activation.gc(),
-        activation.context.stage.scale_mode().to_avm_string(),
-    );
-    Ok(scale_mode.into())
+    let scale_mode = activation.context.stage.scale_mode();
+    Ok(scale_mode.as_avm2_str(activation).into())
 }
 
 /// Implement `scaleMode`'s setter
@@ -278,14 +277,15 @@ pub fn set_scale_mode<'gc>(
     _this: Value<'gc>,
     args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if let Ok(scale_mode) = args.get_string(activation, 0).parse() {
-        activation
-            .context
-            .stage
-            .set_scale_mode(activation.context, scale_mode, true);
-    } else {
+    let scale_mode = args.get_string_non_null(activation, 0, "scaleMode")?;
+    let Some(scale_mode) = StageScaleMode::from_avm2_str(&scale_mode) else {
         return Err(make_error_2008(activation, "scaleMode"));
-    }
+    };
+
+    activation
+        .context
+        .stage
+        .set_scale_mode(activation.context, scale_mode, true);
     Ok(Value::Undefined)
 }
 

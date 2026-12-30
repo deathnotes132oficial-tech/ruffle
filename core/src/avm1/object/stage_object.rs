@@ -192,10 +192,9 @@ pub fn parse_level<'gc>(name: &WStr, activation: &mut Activation<'_, 'gc>) -> Op
 }
 
 fn parse_level_id(digits: &WStr) -> i32 {
-    // TODO: Use `split_first`?
-    let (is_negative, digits) = match digits.get(0) {
-        Some(45) => (true, &digits[1..]),
-        _ => (false, digits),
+    let (is_negative, digits) = match digits.strip_prefix(b'-') {
+        Some(digits) => (true, digits),
+        None => (false, digits),
     };
     let mut level_id: i32 = 0;
     for digit in digits
@@ -487,14 +486,7 @@ fn set_rotation<'gc>(
     this: DisplayObject<'gc>,
     degrees: Value<'gc>,
 ) -> Result<(), Error<'gc>> {
-    if let Some(mut degrees) = property_coerce_to_number(activation, degrees)? {
-        // Normalize into the range of [-180, 180].
-        degrees %= 360.0;
-        if degrees < -180.0 {
-            degrees += 360.0
-        } else if degrees > 180.0 {
-            degrees -= 360.0
-        }
+    if let Some(degrees) = property_coerce_to_number(activation, degrees)? {
         this.set_rotation(degrees.into());
     }
     Ok(())
@@ -541,10 +533,7 @@ fn drop_target<'gc>(activation: &mut Activation<'_, 'gc>, this: DisplayObject<'g
 }
 
 fn url<'gc>(activation: &mut Activation<'_, 'gc>, this: DisplayObject<'gc>) -> Value<'gc> {
-    match this.as_movie_clip() {
-        Some(mc) => AvmString::new_utf8(activation.gc(), mc.movie().url()).into(),
-        None => istr!("").into(),
-    }
+    AvmString::new_utf8(activation.gc(), this.movie().url()).into()
 }
 
 fn high_quality<'gc>(

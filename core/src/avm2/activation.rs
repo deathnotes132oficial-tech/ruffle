@@ -2,7 +2,6 @@
 
 use crate::avm2::Multiname;
 use crate::avm2::Namespace;
-use crate::avm2::array::ArrayStorage;
 use crate::avm2::class::Class;
 use crate::avm2::domain::Domain;
 use crate::avm2::e4x::{escape_attribute_value, escape_element_value};
@@ -34,9 +33,6 @@ use swf::avm2::types::MethodFlags as AbcMethodFlags;
 
 /// Represents a single activation of a given AVM2 function or keyframe.
 pub struct Activation<'a, 'gc: 'a> {
-    /// The number of locals this method uses.
-    num_locals: usize,
-
     /// This represents the outer scope of the method that is executing.
     ///
     /// The outer scope gives an activation access to the "outer world", including
@@ -130,7 +126,6 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     /// `Activation`.
     pub fn from_nothing(context: &'a mut UpdateContext<'gc>) -> Self {
         Self {
-            num_locals: 0,
             outer: ScopeChain::new(context.avm2.stage_domain),
             caller_domain: None,
             caller_movie: None,
@@ -154,7 +149,6 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     /// `SwfMovie` associated with the `MovieClip` being processed.
     pub fn from_domain(context: &'a mut UpdateContext<'gc>, domain: Domain<'gc>) -> Self {
         Self {
-            num_locals: 0,
             outer: ScopeChain::new(context.avm2.stage_domain),
             caller_domain: Some(domain),
             caller_movie: None,
@@ -300,23 +294,21 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     ) -> ArrayObject<'gc> {
         let all_arguments = self.collect_all_arguments(signature, user_arguments);
 
-        let args_array = if method.method().flags.contains(AbcMethodFlags::NEED_REST) {
+        let args_object = if method.method().flags.contains(AbcMethodFlags::NEED_REST) {
             if let Some(rest_args) = all_arguments.get(signature.len()..) {
-                ArrayStorage::from_args(rest_args)
+                ArrayObject::from_slice(self.context, rest_args)
             } else {
-                ArrayStorage::new(0)
+                ArrayObject::empty(self.context)
             }
         } else if method
             .method()
             .flags
             .contains(AbcMethodFlags::NEED_ARGUMENTS)
         {
-            ArrayStorage::from_args(&all_arguments[..user_arguments.len()])
+            ArrayObject::from_slice(self.context, &all_arguments[..user_arguments.len()])
         } else {
             unreachable!();
         };
-
-        let args_object = ArrayObject::from_storage(self.context, args_array);
 
         if method
             .method()
@@ -357,11 +349,6 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         let num_locals = body.num_locals as usize;
 
-        if let Some(bound_class) = method.bound_class() {
-            assert!(this.is_of_type(bound_class));
-        }
-
-        self.num_locals = num_locals;
         self.outer = outer;
         self.caller_domain = Some(outer.domain());
         self.caller_movie = Some(method.owner_movie());
@@ -369,6 +356,12 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         self.stack = stack_frame;
         self.scope_depth = self.context.avm2.scope_stack.len();
         self.is_interpreter = method.is_interpreted();
+
+        // Checked after storing the stack frame, so that it's disposed of if
+        // this panics.
+        if let Some(bound_class) = method.bound_class() {
+            assert!(this.is_of_type(bound_class));
+        }
 
         // Resolve parameters and return type
         method.resolve_info(self)?;
@@ -391,7 +384,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         // `Stack::get_stack_frame` already initializes all values on the frame
         // to undefined, so we just have to increase the stack pointer
-        self.reset_stack();
+        self.stack.set_stack_pointer(num_locals);
 
         // Inherit the caller's default XML namespace if this method doesn't
         // set its own via dxns opcodes.
@@ -547,18 +540,24 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         self.stack.pop()
     }
 
-    /// Pops multiple values off the operand stack, collecting them into a collection.
+    /// Pops multiple values off the operand stack, returning a `Vec`.
     #[inline]
     #[must_use]
-    pub fn pop_stack_args<C>(&self, arg_count: u32) -> C
-    where
-        C: FromIterator<Value<'gc>>,
-    {
+    pub fn pop_multiple(&self, arg_count: u32) -> Vec<Value<'gc>> {
         self.stack
             .pop_args(arg_count)
             .iter()
             .map(Cell::get)
             .collect()
+    }
+
+    /// Pops multiple values off the operand stack, returning an `ArrayObject`.
+    #[inline]
+    #[must_use]
+    pub fn pop_array(&mut self, arg_count: u32) -> ArrayObject<'gc> {
+        let popped_args = self.stack.pop_args(arg_count).iter().map(Cell::get);
+
+        ArrayObject::from_iter(self.context, popped_args)
     }
 
     /// Pops multiple values off the operand stack.
@@ -584,8 +583,9 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
     /// Cleans up after this Activation. This removes stack and local entries,
     /// and clears the scope stack. This method must be called after an Activation
-    /// created with `Activation::init_from_activation` or `Activation::from_script`
-    /// is finished executing.
+    /// initialized with `Activation::init_from_method` or
+    /// `Activation::init_from_builtin` is finished executing. Call it through a
+    /// `DropGuard`, so that it also runs when a panic unwinds.
     ///
     /// This function should take `mut self` instead of `&mut self`, but that
     /// results in worse codegen (the entire Activation is moved).
@@ -595,17 +595,6 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         let stack = self.context.avm2.stack;
         stack.dispose_stack_frame(self.stack.take());
-    }
-
-    /// Clears the operand stack used by this activation.
-    ///
-    /// This is called `reset_stack` because it sets the stack pointer to the
-    /// first stack entry, which also makes it useful for initializing the stack.
-    #[inline]
-    fn reset_stack(&self) {
-        // This sets the stack pointer to the first stack entry, which is right
-        // after all the entries for local registers
-        self.stack.set_stack_pointer(self.num_locals);
     }
 
     /// Clears the scope stack used by this activation.
@@ -637,7 +626,6 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         loop {
             let op = &opcodes[ip];
             ip += 1;
-            avm_debug!(self.avm2(), "Opcode: {op:?}");
 
             let result = match op {
                 Op::PushDouble { value } => self.op_push_double(*value),
@@ -883,9 +871,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         ip: usize,
         original_error: Error<'gc>,
     ) -> Result<usize, Error<'gc>> {
-        let error = if let Some(error) = original_error.as_avm_error() {
-            error
-        } else {
+        let Some(error) = original_error.as_avm_error() else {
             return Err(original_error);
         };
 
@@ -905,15 +891,17 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 };
 
                 if matches {
-                    #[cfg(feature = "avm_debug")]
+                    #[cfg(feature = "avm2_debug")]
                     {
                         let stringified = original_error.to_string(self);
                         tracing::warn!("Caught exception: {}", stringified);
                     }
 
-                    self.reset_stack();
-                    self.push_stack(error);
+                    // Reset stack pointer to the first stack entry.
+                    let body = method.body().expect("non-native method should have a body");
+                    self.stack.set_stack_pointer(body.num_locals as usize);
 
+                    self.push_stack(error);
                     self.clear_scope();
                     return Ok(e.target_offset);
                 }
@@ -1252,12 +1240,41 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 }
                 Value::Object(name_object) => {
                     if let Some(dictionary) = object.as_dictionary_object() {
-                        let _ = self.pop_stack();
-                        let _ = self.pop_stack();
-                        let value = dictionary.get_property_by_object(name_object);
-                        self.push_stack(value);
+                        // In JIT mode, indexing into a dictionary with a QName
+                        // results in the QName being parsed into a Multiname as
+                        // usual, as it would be in `get_property_slow`. For
+                        // example, the following code:
+                        //
+                        // ```
+                        // var dict:Dictionary = new Dictionary();
+                        // dict[new QName("", "hello")] = "value";
+                        // trace(dict["hello"]);
+                        // for (var key in dict) {
+                        //     trace(getQualifiedClassName(key));
+                        // }
+                        // ```
+                        // traces "value", "String".
+                        //
+                        // This behavior only appears in JIT mode, not in
+                        // interpreter mode. It seems that avmplus intended for
+                        // the JIT mode behavior to be the "expected" behavior,
+                        // as it asserts in Dictionary code that QNames never
+                        // get processed as Dictionary keys. However, this
+                        // assert is skipped in non-debug builds of avmplus,
+                        // which makes it possible to insert a QName into a
+                        // Dictionary in interpreter mode.
 
-                        return Ok(());
+                        let disable_fast_path =
+                            !self.is_interpreter() && name_object.as_qname_object().is_some();
+
+                        if !disable_fast_path {
+                            let _ = self.pop_stack();
+                            let _ = self.pop_stack();
+                            let value = dictionary.get_property_by_object(name_object);
+                            self.push_stack(value);
+
+                            return Ok(());
+                        }
                     }
                 }
                 _ => {}
@@ -1327,12 +1344,19 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 }
                 Value::Object(name_object) => {
                     if let Some(dictionary) = object.as_dictionary_object() {
-                        let _ = self.pop_stack();
-                        let _ = self.pop_stack();
-                        let _ = self.pop_stack();
-                        dictionary.set_property_by_object(name_object, value, self.gc());
+                        // See comment in `Activation::op_get_property_fast`
 
-                        return Ok(());
+                        let disable_fast_path =
+                            !self.is_interpreter() && name_object.as_qname_object().is_some();
+
+                        if !disable_fast_path {
+                            let _ = self.pop_stack();
+                            let _ = self.pop_stack();
+                            let _ = self.pop_stack();
+                            dictionary.set_property_by_object(name_object, value, self.gc());
+
+                            return Ok(());
+                        }
                     }
                 }
                 _ => {}
@@ -1579,7 +1603,6 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     fn op_find_def(&mut self, multiname: Gc<'gc, Multiname<'gc>>) -> Result<(), Error<'gc>> {
         // Verifier ensures that multiname is non-lazy
 
-        avm_debug!(self.avm2(), "Resolving {:?}", *multiname);
         let (_, script) = self.domain().find_defining_script(self, &multiname)?;
         let obj = script.globals(self.context)?;
         self.push_stack(obj);
@@ -1587,8 +1610,6 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     }
 
     fn op_find_property(&mut self, multiname: Gc<'gc, Multiname<'gc>>) -> Result<(), Error<'gc>> {
-        avm_debug!(self.context.avm2, "Resolving {:?}", *multiname);
-
         let multiname = multiname.fill_with_runtime_params(self)?;
         let result = self
             .find_definition(&multiname)?
@@ -1603,8 +1624,6 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         &mut self,
         multiname: Gc<'gc, Multiname<'gc>>,
     ) -> Result<(), Error<'gc>> {
-        avm_debug!(self.context.avm2, "Resolving {:?}", *multiname);
-
         let multiname = multiname.fill_with_runtime_params(self)?;
         let result = self
             .find_definition(&multiname)?
@@ -1854,7 +1873,8 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     }
 
     fn op_apply_type(&mut self, num_types: u32) -> Result<(), Error<'gc>> {
-        let args: Vec<_> = self.pop_stack_args(num_types);
+        let args = self.pop_multiple(num_types);
+
         let base = self
             .pop_stack()
             .as_object()
@@ -1868,8 +1888,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     }
 
     fn op_new_array(&mut self, num_args: u32) -> Result<(), Error<'gc>> {
-        let array = self.pop_stack_args(num_args);
-        let array_obj = ArrayObject::from_storage(self.context, array);
+        let array_obj = self.pop_array(num_args);
 
         self.push_stack(array_obj);
 
@@ -2963,55 +2982,33 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         Ok(())
     }
 
-    #[cfg(feature = "avm_debug")]
-    fn op_debug(
-        &mut self,
-        is_local_register: bool,
-        register_name: AvmAtom<'gc>,
-        register: u8,
-    ) -> Result<(), Error<'gc>> {
-        if is_local_register {
-            if (register as usize) < self.num_locals {
-                let value = self.local_register(register as u32);
-
-                avm_debug!(self.avm2(), "Debug: {register_name} = {value:?}");
-            } else {
-                avm_debug!(
-                    self.avm2(),
-                    "Debug: {register_name} = <out-of-bounds register #{register}>",
-                );
-            }
-        } else {
-            avm_debug!(self.avm2(), "Unknown debugging mode!");
-        }
-
-        Ok(())
-    }
-
-    #[cfg(not(feature = "avm_debug"))]
     fn op_debug(
         &mut self,
         _is_local_register: bool,
         _register_name: AvmAtom<'gc>,
         _register: u8,
     ) -> Result<(), Error<'gc>> {
+        // while a debugger is not attached, this is a no-op
+
+        // NOTE: This op will be removed by the optimizer. If this method is
+        // ever changed to do something, this op needs to be removed from the
+        // list of no-op ops in `Op::is_nop`.
+
         Ok(())
     }
 
-    #[cfg(feature = "avm_debug")]
-    fn op_debug_file(&mut self, file_name: AvmAtom<'gc>) -> Result<(), Error<'gc>> {
-        avm_debug!(self.avm2(), "File: {file_name}");
-
-        Ok(())
-    }
-
-    #[cfg(not(feature = "avm_debug"))]
     fn op_debug_file(&mut self, _file_name: AvmAtom<'gc>) -> Result<(), Error<'gc>> {
+        // TODO: Use file name information in stack traces
+
+        // NOTE: This op will be removed by the optimizer. See comment in `op_debug`.
+
         Ok(())
     }
 
-    fn op_debug_line(&mut self, line_num: u32) -> Result<(), Error<'gc>> {
-        avm_debug!(self.avm2(), "Line: {line_num}");
+    fn op_debug_line(&mut self, _line_num: u32) -> Result<(), Error<'gc>> {
+        // TODO: Use line number information in stack traces
+
+        // NOTE: This op will be removed by the optimizer. See comment in `op_debug`.
 
         Ok(())
     }

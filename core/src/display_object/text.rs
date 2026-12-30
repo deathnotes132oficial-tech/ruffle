@@ -1,9 +1,11 @@
 use crate::avm1::Object as Avm1Object;
 use crate::avm2::StageObject as Avm2StageObject;
 use crate::context::{RenderContext, UpdateContext};
-use crate::display_object::{BoundsMode, DisplayObjectBase, MovieClip};
+use crate::display_object::{
+    BoundsMode, DisplayObjectBase, HitTestOptions, MovieClip, TDisplayObject,
+    TDisplayObjectContainer,
+};
 use crate::font::{FontLike, TextRenderSettings};
-use crate::prelude::*;
 use crate::tag_utils::SwfMovie;
 use crate::vminterface::Instantiator;
 use core::fmt;
@@ -11,10 +13,12 @@ use gc_arena::Lock;
 use gc_arena::barrier::unlock;
 use gc_arena::{Collect, Finalization, Gc, Mutation};
 use ruffle_common::utils::HasPrefixField;
+use ruffle_render::matrix::Matrix;
 use ruffle_render::transform::Transform;
 use ruffle_wstr::{WStr, WString};
 use std::borrow::Cow;
 use std::cell::RefCell;
+use swf::{CharacterId, Point, Rectangle, Twips};
 
 #[derive(Clone, Collect, Copy)]
 #[collect(no_drop)]
@@ -140,6 +144,15 @@ impl<'gc> TDisplayObject<'gc> for Text<'gc> {
     }
 
     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
+        if !context.is_offscreen
+            && !self
+                .world_bounds(BoundsMode::Engine)
+                .intersects(&context.stage.view_bounds())
+        {
+            // Off-screen; culled
+            return;
+        }
+
         let shared = self.0.shared.get();
         context.transform_stack.push(&Transform {
             matrix: shared.text_transform,
@@ -347,7 +360,7 @@ struct TextSnapshotChunk<'gc> {
     global_index: usize,
 }
 
-impl<'gc> TextSnapshotChunk<'gc> {
+impl TextSnapshotChunk<'_> {
     fn sub_string(&self, global_index_start: usize, global_index_end: usize) -> &WStr {
         let start = global_index_start.saturating_sub(self.global_index);
         let end = global_index_end

@@ -157,8 +157,8 @@ impl<'gc> Avm1Function<'gc> {
             ExecutionName::Dynamic(n) => n.to_utf8_lossy().into_owned(),
         };
         result.push('(');
-        for i in 0..args.len() {
-            let arg_type = args.get(i).unwrap().type_of(activation);
+        for (i, arg) in args.iter().enumerate() {
+            let arg_type = arg.type_of(activation);
             result.push_str(&arg_type.to_string());
 
             if i < args.len() - 1 {
@@ -342,7 +342,7 @@ impl<'gc> Avm1Function<'gc> {
         // The caller is the previous callee.
         let arguments_caller = activation.callee;
 
-        let name = if cfg!(any(feature = "avm_debug", feature = "tracy_avm")) {
+        let name = if cfg!(feature = "tracy_avm") {
             Cow::Owned(self.debug_string_for_call(activation, name, args))
         } else {
             Cow::Borrowed("[Anonymous]")
@@ -575,6 +575,11 @@ impl<'gc> FunctionObject<'gc> {
             function: Executable::TableNative { native, index },
             constructor: None,
         }
+    }
+
+    /// Whether this function is implemented by native code rather than AVM1 bytecode.
+    pub fn is_native(self) -> bool {
+        !matches!(self.function, Executable::Action(_))
     }
 
     /// A native constructor.

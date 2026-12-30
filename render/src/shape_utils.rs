@@ -2,6 +2,7 @@ use crate::matrix::Matrix;
 use enum_map::Enum;
 use ruffle_wstr::{FromWStr, WStr};
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use swf::{CharacterId, FillStyle, LineStyle, Rectangle, Shape, ShapeRecord, Twips};
 
 /// Controls the accuracy of the approximated quadratic curve, when splitting up a cubic curve
@@ -117,12 +118,12 @@ pub fn calculate_shape_bounds(shape_records: &[swf::ShapeRecord]) -> swf::Rectan
 #[cfg_attr(test, derive(PartialEq))]
 pub enum DrawPath<'a> {
     Stroke {
-        style: &'a LineStyle,
+        style: Cow<'a, LineStyle>,
         is_closed: bool,
         commands: Vec<DrawCommand>,
     },
     Fill {
-        style: &'a FillStyle,
+        style: Cow<'a, FillStyle>,
         commands: Vec<DrawCommand>,
         winding_rule: FillRule,
     },
@@ -539,15 +540,15 @@ impl<'a> ShapeConverter<'a> {
 
         // Draw fills, and then strokes.
         // Paths are drawn in order of style id, not based on the order of the draw commands.
-        for (i, path) in self.fills.iter_mut().enumerate() {
-            // These invariants are checked above (any invalid/empty fill ID should not have been added).
-            debug_assert!(i < self.fill_styles.len());
+        assert_eq!(self.fills.len(), self.fill_styles.len());
+
+        for (path, style) in self.fills.iter_mut().zip(self.fill_styles) {
             if path.segments.is_empty() {
                 continue;
             }
-            let style = unsafe { self.fill_styles.get_unchecked(i) };
+
             self.commands.push(DrawPath::Fill {
-                style,
+                style: Cow::Borrowed(style),
                 commands: path.to_draw_commands().collect(),
                 winding_rule: self.winding_rule,
             });
@@ -557,15 +558,15 @@ impl<'a> ShapeConverter<'a> {
         // Strokes are drawn last because they always appear on top of fills in the same layer.
         // Because path segments can either be open or closed, we convert each stroke segment into
         // a separate draw command.
-        for (i, path) in self.strokes.iter_mut().enumerate() {
-            debug_assert!(i < self.line_styles.len());
-            let style = unsafe { self.line_styles.get_unchecked(i) };
+        assert_eq!(self.strokes.len(), self.line_styles.len());
+
+        for (path, style) in self.strokes.iter_mut().zip(self.line_styles) {
             for segment in &path.segments {
                 if segment.is_empty() {
                     continue;
                 }
                 self.commands.push(DrawPath::Stroke {
-                    style,
+                    style: Cow::Borrowed(style),
                     is_closed: segment.is_closed(),
                     commands: segment.to_draw_commands().collect(),
                 });
@@ -1414,7 +1415,7 @@ mod tests {
         ]);
         let commands = ShapeConverter::from_shape(&shape).into_commands();
         let expected = vec![DrawPath::Fill {
-            style: &FILL_STYLES[0],
+            style: Cow::Borrowed(&FILL_STYLES[0]),
             commands: vec![
                 DrawCommand::MoveTo(swf::Point::from_pixels(100.0, 100.0)),
                 DrawCommand::LineTo(swf::Point::from_pixels(200.0, 100.0)),
@@ -1460,7 +1461,7 @@ mod tests {
         ]);
         let commands = ShapeConverter::from_shape(&shape).into_commands();
         let expected = vec![DrawPath::Fill {
-            style: &FILL_STYLES[0],
+            style: Cow::Borrowed(&FILL_STYLES[0]),
             commands: vec![
                 DrawCommand::MoveTo(swf::Point::from_pixels(100.0, 100.0)),
                 DrawCommand::LineTo(swf::Point::from_pixels(200.0, 100.0)),

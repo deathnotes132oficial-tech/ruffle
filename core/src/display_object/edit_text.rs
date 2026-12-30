@@ -1,8 +1,8 @@
 //! `EditText` display object and support code.
 
 use crate::avm1::{
-    Activation as Avm1Activation, ActivationIdentifier, ArrayBuilder, Attribute, Avm1,
-    ExecutionReason, NativeObject as Avm1NativeObject, Object as Avm1Object,
+    Activation as Avm1Activation, ActivationIdentifier, Avm1, ExecutionReason,
+    NativeObject as Avm1NativeObject, Object as Avm1Object,
 };
 use crate::avm2::object::{
     ClassObject as Avm2ClassObject, EventObject as Avm2EventObject, StageObject as Avm2StageObject,
@@ -14,7 +14,10 @@ use crate::context::{RenderContext, UpdateContext};
 use crate::display_object::interactive::{
     InteractiveObject, InteractiveObjectBase, TInteractiveObject,
 };
-use crate::display_object::{Avm1TextFieldBinding, BoundsMode, DisplayObjectBase};
+use crate::display_object::{
+    Avm1TextFieldBinding, BoundsMode, DisplayObject, DisplayObjectBase, HitTestOptions,
+    TDisplayObject,
+};
 use crate::events::{
     ClipEvent, ClipEventResult, ImeCursorArea, ImeEvent, ImeNotification, ImePurpose,
     PlayerNotification, TextControlCode,
@@ -26,7 +29,7 @@ use crate::html::{
     FormatSpans, Layout, LayoutBox, LayoutContent, LayoutContext, LayoutLine, LayoutMetrics,
     Position, TextFormat,
 };
-use crate::prelude::*;
+use crate::player::PlayerRuntime;
 use crate::string::{AvmString, SwfStrExt as _, WStr, WString, utils as string_utils};
 use crate::tag_utils::SwfMovie;
 use crate::vminterface::{AvmObject, Instantiator};
@@ -37,26 +40,31 @@ use gc_arena::barrier::unlock;
 use gc_arena::lock::{Lock, RefLock};
 use gc_arena::{Collect, Finalization, Gc, Mutation};
 use ruffle_common::utils::HasPrefixField;
-use ruffle_macros::istr;
+use ruffle_macros::{Avm2Enum, istr};
 use ruffle_render::commands::Command as RenderCommand;
 use ruffle_render::commands::CommandHandler;
+use ruffle_render::matrix::Matrix;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::transform::Transform;
 use ruffle_wstr::WStrToUtf8;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::VecDeque;
-use swf::ColorTransform;
+use swf::{CharacterId, Color, ColorTransform, Point, Rectangle, Twips};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::interactive::Avm2MousePick;
 
 /// The kind of autosizing behavior an `EditText` should have, if any
-#[derive(Copy, Clone, Collect, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Collect, Debug, PartialEq, Eq, Avm2Enum)]
 #[collect(no_drop)]
 pub enum AutoSizeMode {
+    #[avm2_variant("none")]
     None,
+    #[avm2_variant("left")]
     Left,
+    #[avm2_variant("center")]
     Center,
+    #[avm2_variant("right")]
     Right,
 }
 
@@ -448,7 +456,9 @@ impl<'gc> EditText<'gc> {
     }
 
     pub fn set_text(self, text: &WStr, context: &mut UpdateContext<'gc>) {
-        if self.text() == text {
+        let force_update = self.take_force_next_text_update();
+
+        if self.text() == text && !force_update {
             // Note: this check not only prevents text relayout,
             // but it also has observable effects, because text
             // format is not being reset to the default format.
@@ -482,7 +492,9 @@ impl<'gc> EditText<'gc> {
     }
 
     pub fn set_html_text(self, text: &WStr, context: &mut UpdateContext<'gc>) {
-        if self.html_text() == text {
+        let force_update = self.take_force_next_text_update();
+
+        if self.html_text() == text && !force_update {
             // Note: this check not only prevents text relayout,
             // but it also has observable effects, because not
             // every set of spans is representable as HTML.
@@ -510,6 +522,20 @@ impl<'gc> EditText<'gc> {
 
     pub fn set_new_text_format(self, tf: TextFormat) {
         self.0.text_spans.borrow_mut().set_default_format(tf);
+    }
+
+    /// Makes the next `set_text` or `set_html_text` call update the text,
+    /// even when it doesn't change.
+    ///
+    /// This is used when the default text format changes.
+    pub fn force_next_text_update(self) {
+        self.set_flag(EditTextFlag::FORCE_NEXT_TEXT_UPDATE, true);
+    }
+
+    fn take_force_next_text_update(self) -> bool {
+        let force_update = self.contains_flag(EditTextFlag::FORCE_NEXT_TEXT_UPDATE);
+        self.set_flag(EditTextFlag::FORCE_NEXT_TEXT_UPDATE, false);
+        force_update
     }
 
     pub fn text_format(self, from: usize, to: usize) -> TextFormat {
@@ -778,7 +804,8 @@ impl<'gc> EditText<'gc> {
 
     fn device_font_scale_x(self) -> f32 {
         let m = self.local_to_global_matrix();
-        m.d / m.a
+        // The y scale over the x scale. Unlike d / a, it's defined at a quarter turn.
+        m.determinant() / (m.a * m.a + m.b * m.b)
     }
 
     /// Returns the matrix for transforming from layout
@@ -1131,7 +1158,7 @@ impl<'gc> EditText<'gc> {
         });
     }
 
-    /// Render the black selection background.
+    /// Render the selection background.
     fn render_selection_background(self, context: &mut RenderContext<'_, 'gc>) {
         let Some(selection) = self.visible_selection() else {
             return;
@@ -1184,12 +1211,17 @@ impl<'gc> EditText<'gc> {
         let width = x_end - x_start;
         let height = line_bounds.height() + leading;
 
-        let color = if self.has_focus() {
-            Color::BLACK
-        } else {
-            Color::GRAY
+        // AIR's selection colors differ from Flash Player's.
+        let color = match (context.player_runtime, self.has_focus()) {
+            (PlayerRuntime::FlashPlayer, true) => Color::BLACK,
+            (PlayerRuntime::FlashPlayer, false) => Color::GRAY,
+            (PlayerRuntime::AIR, true) => Color::from_rgb(0xB5D5FF, 255),
+            (PlayerRuntime::AIR, false) => Color::from_rgb(0xD4D4D4, 255),
         };
-        let selection_box = context.transform_stack.transform().matrix
+
+        let transform = context.transform_stack.transform();
+        let color = &transform.color_transform * color;
+        let selection_box = transform.matrix
             * Matrix::create_box(
                 width.to_pixels() as f32,
                 height.to_pixels() as f32,
@@ -1286,10 +1318,13 @@ impl<'gc> EditText<'gc> {
                     if glyph.renderable(context) {
                         // If it's highlighted, override the color.
                         if matches!(visible_selection, Some(visible_selection) if visible_selection.contains(start + pos)) {
-                            // Set text color to white
+                            let color_transform = match context.player_runtime {
+                                PlayerRuntime::AIR => ColorTransform::multiply_from(Color::BLACK),
+                                PlayerRuntime::FlashPlayer => ColorTransform::IDENTITY,
+                            };
                             context.transform_stack.push(&Transform {
                                 matrix: transform.matrix,
-                                color_transform: ColorTransform::IDENTITY,
+                                color_transform,
                                 perspective_projection: transform.perspective_projection,
                                 tz: transform.tz,
                             });
@@ -2101,22 +2136,6 @@ impl<'gc> EditText<'gc> {
         self.on_changed(&mut activation);
     }
 
-    fn initialize_listeners(self, activation: &mut Avm1Activation<'_, 'gc>) {
-        let Some(object) = self.object1() else {
-            return;
-        };
-
-        // Set the TextField as its own listener to match Flash's behavior.
-        // This makes it so that the TextField's handlers are called before other listeners'.
-        let listeners = ArrayBuilder::new(activation).with([object.into()]);
-        object.define_value(
-            activation.gc(),
-            istr!("_listeners"),
-            listeners.into(),
-            Attribute::DONT_ENUM | Attribute::DONT_DELETE,
-        );
-    }
-
     fn on_changed(self, activation: &mut Avm1Activation<'_, 'gc>) {
         if let Some(object) = self.object1() {
             let _ = object.call_method(
@@ -2169,7 +2188,6 @@ impl<'gc> EditText<'gc> {
 
             self.set_object(Some(object.into()), activation.gc());
 
-            // The constructor is called, even though it does nothing by default.
             if let Some(constr) = constr {
                 let _ = constr.construct_on_existing(&mut activation, object, &[]);
             }
@@ -2182,8 +2200,6 @@ impl<'gc> EditText<'gc> {
             }
             // People can bind to properties of TextFields the same as other display objects.
             Avm1TextFieldBinding::bind_variables(activation);
-
-            self.initialize_listeners(activation);
         });
     }
 
@@ -2475,11 +2491,11 @@ impl<'gc> EditText<'gc> {
     }
 
     fn open_url(self, context: &mut UpdateContext<'gc>, url: &WStr, target: &WStr) {
-        if let Some(address) = url.strip_prefix(WStr::from_units(b"asfunction:")) {
+        if let Some(address) = url.strip_prefix_ignore_case(WStr::from_units(b"asfunction:")) {
             if let Err(e) = self.execute_avm1_asfunction(context, address) {
-                error!("Couldn't execute URL \"{url:?}\": {e:?}");
+                tracing::error!("Couldn't execute URL \"{url:?}\": {e:?}");
             }
-        } else if let Some(address) = url.strip_prefix(WStr::from_units(b"event:")) {
+        } else if let Some(address) = url.strip_prefix_ignore_case(WStr::from_units(b"event:")) {
             if let Some(object) = self.object2() {
                 let mut activation = Avm2Activation::from_nothing(context);
                 let text = AvmString::new(activation.gc(), address);
@@ -3136,6 +3152,9 @@ impl<'gc> TInteractiveObject<'gc> for EditText<'gc> {
         focused: bool,
         _other: Option<InteractiveObject<'gc>>,
     ) {
+        // The selection and caret depend on focus.
+        self.invalidate_cached_bitmap();
+
         if !focused {
             // Commit IME on focus lost.
             self.ensure_ime_committed(context);
@@ -3191,6 +3210,7 @@ bitflags::bitflags! {
         const HAS_BACKGROUND = 1 << 1;
         const CONDENSE_WHITE = 1 << 13;
         const ALWAYS_SHOW_SELECTION = 1 << 14;
+        const FORCE_NEXT_TEXT_UPDATE = 1 << 15;
 
         // The following bits need to match `swf::EditTextFlag`.
         const READ_ONLY = 1 << 3;
@@ -3453,8 +3473,8 @@ impl EditTextRestrict {
             .collect::<VecDeque<char>>();
         let mut tokens: VecDeque<EditTextRestrictToken> = VecDeque::with_capacity(characters.len());
 
-        while !characters.is_empty() {
-            match characters.pop_front().unwrap() {
+        while let Some(c) = characters.pop_front() {
+            match c {
                 // Handle escapes: \\, \-, \^.
                 // In fact, other escapes also work, so that \a is equivalent to a, not to \\a.
                 '\\' => {
@@ -3487,8 +3507,8 @@ impl EditTextRestrict {
         let mut current_intervals: Vec<(char, char)> = vec![];
         let mut last_char: Option<char> = None;
         let mut now_allowing = true;
-        while !tokens.is_empty() {
-            last_char = match tokens.pop_front().unwrap() {
+        while let Some(token) = tokens.pop_front() {
+            last_char = match token {
                 EditTextRestrictToken::Char(c) => {
                     current_intervals.push((c, c));
                     Some(c)

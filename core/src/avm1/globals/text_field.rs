@@ -1,9 +1,12 @@
 use crate::avm1::activation::Activation;
 use crate::avm1::error::Error;
-use crate::avm1::globals::bitmap_filter;
+use crate::avm1::globals::object::define_listeners;
+use crate::avm1::globals::{bitmap_filter, text_format};
 use crate::avm1::object::NativeObject;
-use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
-use crate::avm1::{ArrayBuilder, Object, Value, globals};
+use crate::avm1::property_decl::{
+    self, DeclContext, PropertyOrder, StaticDeclarations, SystemClass,
+};
+use crate::avm1::{ArrayBuilder, Attribute, Object, Value, globals};
 use crate::display_object::{
     AutoSizeMode, EditText, TDisplayObject, TInteractiveObject, TextSelection,
 };
@@ -67,6 +70,11 @@ const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     "thickness" => property(tf_getter!(thickness), tf_setter!(set_thickness); VERSION_8);
     "sharpness" => property(tf_getter!(sharpness), tf_setter!(set_sharpness); VERSION_8);
     "filters" => property(tf_getter!(filters), tf_setter!(set_filters); DONT_DELETE | VERSION_8);
+};
+
+/// Defined lazily by the constructor, see
+/// [`property_decl::define_lazy_proto_properties`].
+const LAZY_PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     "scroll" => property(tf_getter!(scroll), tf_setter!(set_scroll));
     "maxscroll" => property(tf_getter!(maxscroll));
     "borderColor" => property(tf_getter!(border_color), tf_setter!(set_border_color));
@@ -104,9 +112,39 @@ pub fn create_class<'gc>(
     context: &mut DeclContext<'_, 'gc>,
     super_proto: Object<'gc>,
 ) -> SystemClass<'gc> {
-    let class = context.empty_class(super_proto, PropertyOrder::PrototypeFirst);
+    let class = context.native_class(
+        constructor,
+        None,
+        super_proto,
+        PropertyOrder::PrototypeFirst,
+    );
     context.define_properties_on(class.proto, PROTO_DECLS(context));
     class
+}
+
+/// The constructor, also called on the objects of TextField display objects.
+/// Besides defining the lazily defined prototype properties, which happens
+/// even for `new TextField()` without a display object, it gives the object
+/// its own listeners.
+fn constructor<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    this: Object<'gc>,
+    _args: &[Value<'gc>],
+) -> Result<Value<'gc>, Error<'gc>> {
+    if let Some(Value::Object(proto)) = this.get_data(istr!("__proto__"), activation) {
+        property_decl::define_lazy_proto_properties(activation, proto, LAZY_PROTO_DECLS);
+    }
+
+    // The object listens to itself, so its own handlers run before those of
+    // other listeners.
+    define_listeners(
+        activation,
+        this,
+        [this.into()],
+        Attribute::DONT_ENUM | Attribute::DONT_DELETE,
+    );
+
+    Ok(this.into())
 }
 
 pub fn password<'gc>(
@@ -139,6 +177,10 @@ fn new_text_format<'gc>(
         activation.gc(),
         NativeObject::TextFormat(Gc::new(activation.gc(), text_format.into())),
     );
+    text_format::define_instance_properties(activation, object);
+    if let Some(Value::Object(proto)) = proto {
+        text_format::define_lazy_proto_properties(activation, proto);
+    }
     object
 }
 
@@ -156,10 +198,12 @@ fn set_new_text_format<'gc>(
     _activation: &mut Activation<'_, 'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if let [Value::Object(text_format), ..] = args
+    if let Some(text_format) = args.get(0).and_then(|v| v.as_object_ignoring_clip())
         && let NativeObject::TextFormat(text_format) = text_format.native()
     {
         text_field.set_new_text_format(text_format.borrow().clone());
+        // The next text or HTML text assignment applies even when the text doesn't change.
+        text_field.force_next_text_update();
     }
 
     Ok(Value::Undefined)
@@ -172,23 +216,29 @@ fn get_text_format<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     let (begin_index, end_index) = match args {
         [begin_index, end_index, ..] => {
-            let begin_index = begin_index.coerce_to_u32(activation)? as usize;
-            let end_index = end_index.coerce_to_u32(activation)? as usize;
+            let begin_index = begin_index.coerce_to_i32(activation)?;
+            let end_index = end_index.coerce_to_i32(activation)?;
             (begin_index, end_index)
         }
         [begin_index] => {
-            let begin_index = begin_index.coerce_to_u32(activation)? as usize;
-            let end_index = begin_index + 1;
-            (begin_index, end_index)
+            let begin_index = begin_index.coerce_to_i32(activation)?;
+            (begin_index, begin_index.wrapping_add(1))
         }
-        [] => {
-            let begin_index = 0;
-            let end_index = text_field.text_length();
-            (begin_index, end_index)
-        }
+        [] => (0, i32::MAX),
     };
 
-    let text_format = text_field.text_format(begin_index, end_index);
+    let text_length = text_field.text_length();
+    let clamp = |index: i32| (index.max(0) as usize).min(text_length);
+    let (begin_index, end_index) = (clamp(begin_index), clamp(end_index));
+
+    // Empty ranges have no format.
+    // TODO: Move this check to `EditText::text_format` once AVM2's
+    // `getTextFormat` is verified to handle reversed ranges the same way.
+    let text_format = if begin_index < end_index {
+        text_field.text_format(begin_index, end_index)
+    } else {
+        TextFormat::default()
+    };
     Ok(new_text_format(activation, text_format).into())
 }
 
@@ -197,16 +247,22 @@ fn set_text_format<'gc>(
     activation: &mut Activation<'_, 'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
+    let mut error = None;
     let (begin_index, end_index, text_format) = match args {
         [begin_index, end_index, text_format, ..] => {
-            let begin_index = begin_index.coerce_to_u32(activation)? as usize;
-            let end_index = end_index.coerce_to_u32(activation)? as usize;
+            let begin_index = begin_index.coerce_to_i32(activation)?.max(0) as usize;
+            let end_index = end_index.coerce_to_i32(activation)?.max(0) as usize;
             (begin_index, end_index, text_format)
         }
         [begin_index, text_format, ..] => {
-            let begin_index = begin_index.coerce_to_u32(activation)? as usize;
-            let end_index = begin_index + 1;
-            (begin_index, end_index, text_format)
+            // When coercing the index throws, Flash Player still applies
+            // the format at index 0, and throws afterwards.
+            let begin_index = begin_index.coerce_to_i32(activation).unwrap_or_else(|e| {
+                error = Some(e);
+                0
+            });
+            let end_index = begin_index.wrapping_add(1).max(0) as usize;
+            (begin_index.max(0) as usize, end_index, text_format)
         }
         [text_format] => {
             let begin_index = 0;
@@ -216,7 +272,7 @@ fn set_text_format<'gc>(
         _ => return Ok(Value::Undefined),
     };
 
-    if let Value::Object(text_format) = text_format
+    if let Some(text_format) = text_format.as_object_ignoring_clip()
         && let NativeObject::TextFormat(text_format) = text_format.native()
     {
         text_field.set_text_format(
@@ -227,7 +283,7 @@ fn set_text_format<'gc>(
         );
     }
 
-    Ok(Value::Undefined)
+    error.map_or(Ok(Value::Undefined), Err)
 }
 
 fn replace_sel<'gc>(
@@ -846,18 +902,7 @@ fn set_filters<'gc>(
     activation: &mut Activation<'_, 'gc>,
     value: Value<'gc>,
 ) -> Result<(), Error<'gc>> {
-    let mut filters = vec![];
-    if let Value::Object(value) = value {
-        for index in value.get_keys(activation, false).into_iter().rev() {
-            let filter_object = value
-                .get(index, activation)?
-                .coerce_to_object_or_bare(activation)?;
-            if let Some(filter) = bitmap_filter::avm1_to_filter(filter_object, activation.context) {
-                filters.push(filter);
-            }
-        }
-    }
-    this.set_filters(filters.into_boxed_slice());
+    this.set_filters(bitmap_filter::value_to_filters(activation, value)?);
     Ok(())
 }
 

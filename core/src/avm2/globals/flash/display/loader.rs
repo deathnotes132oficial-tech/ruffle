@@ -5,7 +5,7 @@ use indexmap::IndexMap;
 
 use crate::avm2::ClassObject;
 use crate::avm2::activation::Activation;
-use crate::avm2::error::make_error_2007;
+use crate::avm2::error::{make_error_2007, make_error_2146};
 use crate::avm2::globals::flash::display::display_object::initialize_for_allocator;
 use crate::avm2::globals::slots::flash_display_loader as loader_slots;
 use crate::avm2::globals::slots::flash_net_url_request as url_request_slots;
@@ -17,6 +17,7 @@ use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
 use crate::avm2::{Error, Object};
 use crate::backend::navigator::{NavigationMethod, Request};
+use crate::config::NetworkingAccessMode;
 use crate::display_object::LoaderDisplay;
 use crate::display_object::MovieClip;
 use crate::loader::LoadManager;
@@ -91,6 +92,10 @@ pub fn load<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     let url_request = args.get_object(activation, 0, "request")?;
     let context = args.try_get_object(1);
+
+    if activation.context.allow_networking == NetworkingAccessMode::None {
+        return Err(make_error_2146(activation, "Loader.load"));
+    }
 
     let loader_info = content_loader_info(this);
 

@@ -10,7 +10,7 @@ type Constructor<Type, Description> = Box<dyn Fn(&Descriptors, &Description) -> 
 
 /// A pooled render target. Accounted for in the memory report like any other
 /// texture Ruffle creates; see `tracked_texture_totals`.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct PooledTexture(pub wgpu::Texture, pub wgpu::TextureView);
 
 impl PooledTexture {
@@ -216,6 +216,12 @@ pub struct PoolEntry<Type, Description: BufferDescription> {
     item: Option<Type>,
     description: Description,
     pool: Weak<PoolInner<(Type, Description)>>,
+}
+
+impl<Type: PartialEq, Description: BufferDescription> PartialEq for PoolEntry<Type, Description> {
+    fn eq(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.pool, &other.pool) && self.item.eq(&other.item)
+    }
 }
 
 impl<Type, Description: BufferDescription> Debug for PoolEntry<Type, Description>

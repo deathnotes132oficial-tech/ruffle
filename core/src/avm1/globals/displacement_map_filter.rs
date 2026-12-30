@@ -78,10 +78,10 @@ impl<'gc> DisplacementMapFilter<'gc> {
 
     fn map_bitmap(self, activation: &mut Activation<'_, 'gc>) -> Option<Object<'gc>> {
         if let Some(map_bitmap) = self.0.map_bitmap.get() {
-            let proto = activation.prototypes().bitmap_data;
-            let result = Object::new(activation.strings(), Some(proto));
-            result.set_native(activation.gc(), NativeObject::BitmapData(map_bitmap));
-            Some(result)
+            let class_name = [istr!("flash"), istr!("display"), istr!("BitmapData")];
+            let proto = activation.resolve_prototype(class_name);
+            let native = NativeObject::BitmapData(map_bitmap);
+            Some(Object::new_with_native(activation.strings(), proto, native))
         } else {
             None
         }
@@ -92,7 +92,7 @@ impl<'gc> DisplacementMapFilter<'gc> {
         activation: &mut Activation<'_, 'gc>,
         value: Option<&Value<'gc>>,
     ) -> Result<(), Error<'gc>> {
-        if let Some(Value::Object(object)) = value
+        if let Some(object) = value.and_then(|v| v.as_object_ignoring_clip())
             && let NativeObject::BitmapData(bitmap_data) = object.native()
         {
             unlock!(
@@ -126,7 +126,7 @@ impl<'gc> DisplacementMapFilter<'gc> {
             }
         }
 
-        if let Value::Object(object) = value {
+        if let Some(object) = value.as_object_ignoring_clip() {
             let x = object
                 .get_local_stored(istr!("x"), activation)
                 .map(|x| x.coerce_to_f64(activation));
@@ -281,6 +281,10 @@ impl<'gc> DisplacementMapFilter<'gc> {
         Ok(())
     }
 
+    pub fn map_bitmap_data(self) -> Option<BitmapData<'gc>> {
+        self.0.map_bitmap.get()
+    }
+
     pub fn filter(
         self,
         context: &mut UpdateContext<'gc>,
@@ -289,11 +293,12 @@ impl<'gc> DisplacementMapFilter<'gc> {
         let map_point = filter.map_point.get();
         ruffle_render::filters::DisplacementMapFilter {
             color: filter.color.get(),
-            component_x: filter.component_x.get() as u8,
-            component_y: filter.component_y.get() as u8,
+            component_x: filter.component_x.get() as u32,
+            component_y: filter.component_y.get() as u32,
             map_bitmap: filter
                 .map_bitmap
                 .get()
+                .filter(|b| !b.disposed())
                 .map(|b| b.bitmap_handle(context.gc(), context.renderer)),
             map_point: (map_point.x, map_point.y),
             mode: filter.mode.get(),

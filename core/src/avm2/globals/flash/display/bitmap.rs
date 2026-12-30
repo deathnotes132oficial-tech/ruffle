@@ -73,8 +73,8 @@ pub fn bitmap_allocator<'gc>(
     unreachable!("A Bitmap subclass should have Bitmap in superclass chain");
 }
 
-/// Implements `flash.display.Bitmap`'s `init` method, which is called from the constructor
-pub fn init<'gc>(
+/// Implements `flash.display.Bitmap`'s `ctor` method, which is called from the constructor
+pub fn ctor<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
     args: FunctionArgs<'_, 'gc>,
@@ -84,7 +84,7 @@ pub fn init<'gc>(
     let bitmap_data = args.try_get_object(0).and_then(|o| o.as_bitmap_data());
 
     let pixel_snapping = args
-        .get_string(activation, 1)
+        .get_string_non_null(activation, 1, "pixelSnapping")?
         .parse()
         .map_err(|_| make_error_2008(activation, "pixelSnapping"))?;
 
@@ -143,6 +143,10 @@ pub fn set_bitmap_data<'gc>(
         };
 
         bitmap.set_bitmap_data(activation.context, bitmap_data);
+
+        // Flash Player resets these even when assigning the same BitmapData.
+        bitmap.set_smoothing(false);
+        bitmap.set_pixel_snapping(PixelSnapping::Auto);
     }
 
     Ok(Value::Undefined)
@@ -178,7 +182,7 @@ pub fn set_pixel_snapping<'gc>(
 
     if let Some(bitmap) = this.as_display_object().and_then(|dobj| dobj.as_bitmap()) {
         let pixel_snapping = args
-            .get_string(activation, 0)
+            .get_string_non_null(activation, 0, "pixelSnapping")?
             .parse()
             .map_err(|_| make_error_2008(activation, "pixelSnapping"))?;
 

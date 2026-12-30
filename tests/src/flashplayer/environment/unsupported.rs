@@ -1,10 +1,13 @@
+use crate::flashplayer::config::FlashPlayerDefinition;
+use std::path::Path;
+use std::process::Command;
 use std::time::SystemTime;
 
 #[derive(Debug)]
 pub struct PlayerEnvironment;
 
 impl PlayerEnvironment {
-    pub fn new(_log_warnings: bool) -> Self {
+    pub fn new(_log_warnings: bool, _player: &FlashPlayerDefinition) -> Self {
         panic!("Unsupported platform :( Feel free to add support and open a PR!");
     }
 
@@ -16,7 +19,7 @@ impl PlayerEnvironment {
         None
     }
 
-    pub fn configure(&self, _command: &mut std::process::Command) {
+    pub fn command(&self, _swf: &Path) -> Command {
         panic!("Unsupported platform :( Feel free to add support and open a PR!");
     }
 }

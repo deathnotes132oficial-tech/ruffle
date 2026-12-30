@@ -121,9 +121,11 @@ impl MenuBar {
                             for bookmark in bookmarks.iter().filter(|x| !x.is_invalid()) {
                                 if Button::new(&bookmark.name).ui(ui).clicked() {
                                     ui.close();
+                                    let mut options = self.default_launch_options.clone();
+                                    options.custom_title = Some(bookmark.name.clone());
                                     let _ = self.event_loop.send_event(RuffleEvent::Open(
                                         bookmark.content_descriptor.clone(),
-                                        Box::new(self.default_launch_options.clone()),
+                                        Box::new(options),
                                     ));
                                 }
                             }
@@ -374,8 +376,7 @@ impl MenuBar {
 
                     let original_forced_scale_mode = player
                         .as_mut()
-                        .map(|player| player.forced_scale_mode())
-                        .unwrap_or_default();
+                        .is_some_and(|player| player.forced_scale_mode());
                     let mut forced_scale_mode = original_forced_scale_mode;
                     ui.checkbox(&mut forced_scale_mode, text(locale, "scale-mode-force"))
                         .on_hover_text_at_pointer(text(locale, "scale-mode-force-tooltip"));
@@ -455,7 +456,7 @@ impl MenuBar {
     ) {
         ui.menu_button(text(locale, "controls-menu"), |ui| {
             ui.add_enabled_ui(player.is_some(), |ui| {
-                let playing = player.as_ref().map(|p| p.is_playing()).unwrap_or_default();
+                let playing = player.as_ref().is_some_and(|p| p.is_playing());
                 let btn_name = if playing {
                     "controls-menu-suspend"
                 } else {

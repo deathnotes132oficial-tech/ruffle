@@ -546,7 +546,7 @@ impl<'gc> VTable<'gc> {
         for interface in class.all_interfaces() {
             for interface_trait in interface.traits() {
                 let interface_name = interface_trait.name();
-                if !interface_name.namespace().is_public() {
+                if !interface_name.namespace().is_public_unnamed() {
                     let public_name = QName::new(internal_ns, interface_name.local_name());
                     if let Some(prop) = this.resolved_traits.get(public_name).copied() {
                         this.resolved_traits.insert(interface_name, prop);
@@ -574,33 +574,22 @@ impl<'gc> VTable<'gc> {
         context: &mut UpdateContext<'gc>,
         receiver: Value<'gc>,
         disp_id: usize,
-    ) -> Option<FunctionObject<'gc>> {
-        self.get_full_method(disp_id)
-            .map(|method| Self::bind_method(context, receiver, method))
-    }
-
-    /// Bind an instance method to a receiver, allowing it to be used as a value. See `VTable::make_bound_method`
-    ///
-    /// It is the caller's responsibility to ensure that the `receiver` passed
-    /// to this method is not Value::Null or Value::Undefined.
-    pub fn bind_method(
-        context: &mut UpdateContext<'gc>,
-        receiver: Value<'gc>,
-        method: &ClassBoundMethod<'gc>,
     ) -> FunctionObject<'gc> {
+        let full_method = self.get_full_method(disp_id).expect("Valid disp id passed");
+
         FunctionObject::from_method(
             context,
-            method.method,
-            method.scope(),
+            full_method.method,
+            full_method.scope(),
             Some(receiver),
-            method.super_class_obj,
+            full_method.super_class_obj,
         )
     }
 
     pub fn public_properties(self) -> impl Iterator<Item = (AvmString<'gc>, Property)> {
         self.resolved_traits()
             .iter()
-            .filter(|(_, ns, _)| ns.is_public())
+            .filter(|(_, ns, _)| ns.is_public_unnamed())
             .map(|(name, _, prop)| (name, *prop))
     }
 }

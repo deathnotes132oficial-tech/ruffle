@@ -24,6 +24,7 @@ pub mod context_menu;
 mod drawing;
 mod ecma_conversions;
 pub mod events;
+mod fixed16_math;
 pub mod focus_tracker;
 pub mod font;
 mod frame_lifecycle;
@@ -39,7 +40,7 @@ mod net_connection;
 mod orphan_manager;
 pub mod pixel_bender;
 mod player;
-mod prelude;
+mod shared_object;
 pub mod socket;
 mod streams;
 pub mod string;
@@ -63,11 +64,14 @@ pub use context_menu::ContextMenuItem;
 pub use events::PlayerEvent;
 pub use indexmap;
 pub use loader::LoadBehavior;
-pub use player::{Player, PlayerBuilder, PlayerMode, PlayerRuntime, StaticCallstack};
+pub use player::{
+    EmulatedPlatform, Player, PlayerBuilder, PlayerMode, PlayerRuntime, StaticCallstack, TickMode,
+};
 pub use ruffle_common::duration::FloatDuration;
 pub use ruffle_render::backend::ViewportDimensions;
 pub use swf;
 pub use swf::Color;
+pub use timer::TimerClock;
 pub use ttf_parser;
 
 /// The newest Flash Player version known to Ruffle.

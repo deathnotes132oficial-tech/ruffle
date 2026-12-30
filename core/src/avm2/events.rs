@@ -434,20 +434,10 @@ fn dispatch_event_to_target<'gc>(
     event: EventObject<'gc>,
     simulate_dispatch: bool,
 ) {
-    avm_debug!(
-        activation.context.avm2,
-        "Event dispatch: {} to {current_target:?}",
-        event.event().event_type(),
-    );
-
-    let dispatch_list = dispatcher.get_slot(slots::DISPATCH_LIST).as_object();
-
-    if dispatch_list.is_none() {
+    let Some(dispatch_list) = dispatcher.get_slot(slots::DISPATCH_LIST).as_object() else {
         // Objects with no dispatch list act as if they had an empty one
         return;
-    }
-
-    let dispatch_list = dispatch_list.unwrap();
+    };
 
     let mc = activation.gc();
     let mut evtmut = event.event_mut(mc);
@@ -491,7 +481,7 @@ fn dispatch_event_to_target<'gc>(
                 activation,
                 Some(handler.executable().as_method().owner_movie()),
                 err,
-                &format!("Error dispatching event \"{}\"", event_name),
+                &format!("Error dispatching event \"{event_name}\""),
             );
         }
     }

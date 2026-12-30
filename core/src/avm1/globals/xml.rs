@@ -2,13 +2,15 @@
 
 use std::cell::Cell;
 
-use crate::avm_warn;
 use crate::avm1::function::ExecutionReason;
-use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
+use crate::avm1::property_decl::{
+    self, DeclContext, PropertyOrder, StaticDeclarations, SystemClass,
+};
 use crate::avm1::xml::{ELEMENT_NODE, TEXT_NODE, XmlNode};
 use crate::avm1::{Activation, Attribute, Error, NativeObject, Object, Value};
 use crate::backend::navigator::Request;
 use crate::string::{AvmString, StringContext, WStr, WString};
+use crate::{avm_warn, avm1_stub};
 use gc_arena::barrier::unlock;
 use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc};
@@ -16,7 +18,7 @@ use quick_xml::encoding::EncodingError;
 use quick_xml::errors::IllFormedError;
 use quick_xml::events::attributes::AttrError;
 use quick_xml::{Reader, events::Event};
-use ruffle_common::xml::avm1_unescape;
+use ruffle_common::xml::{CoalescedEvent, TextCoalescer, avm1_unescape};
 use ruffle_macros::istr;
 
 #[derive(Clone, Copy, Collect)]
@@ -50,7 +52,6 @@ pub enum XmlStatus {
     AttributeNotTerminated = -8,
 
     /// A start-tag was not matched with an end-tag.
-    #[expect(dead_code)]
     MismatchedStart = -9,
 
     /// An end-tag was encountered without a matching start-tag.
@@ -82,6 +83,9 @@ pub struct XmlData<'gc> {
 
     /// The last parse error encountered, if any.
     status: Cell<XmlStatus>,
+
+    /// The value of `loaded`, if it was set to anything but `undefined`.
+    loaded: Cell<Option<bool>>,
 }
 
 impl<'gc> Xml<'gc> {
@@ -100,6 +104,7 @@ impl<'gc> Xml<'gc> {
                 doctype: Lock::new(None),
                 id_map: Object::new_without_proto(context.gc()),
                 status: Cell::new(XmlStatus::NoError),
+                loaded: Cell::new(None),
             },
         ));
         object.set_native(gc_context, NativeObject::Xml(xml));
@@ -141,17 +146,34 @@ impl<'gc> Xml<'gc> {
     ) -> Result<(), quick_xml::Error> {
         let data_utf8 = data.to_utf8_lossy();
         let mut parser = Reader::from_str(&data_utf8);
+        parser.config_mut().allow_dangling_amp = true;
+        let mut text_coalescer = TextCoalescer::default();
         let mut open_tags = vec![self.root()];
 
         self.0.status.set(XmlStatus::NoError);
 
         loop {
-            let event = parser.read_event().map_err(|error| {
+            let event = text_coalescer.read_event(|| parser.read_event());
+            let event = event.map_err(|error| {
                 self.0.status.set(match error {
                     quick_xml::Error::Syntax(_)
                     | quick_xml::Error::InvalidAttr(AttrError::ExpectedEq(_))
                     | quick_xml::Error::InvalidAttr(AttrError::Duplicated(_, _)) => {
                         XmlStatus::ElementMalformed
+                    }
+                    // Flash only treats the start-tag as unmatched when the end-tag
+                    // closes the element directly above it, as in `<a><b>foo</a>`.
+                    quick_xml::Error::IllFormed(IllFormedError::MismatchedEndTag {
+                        ref found,
+                        ..
+                    }) if open_tags
+                        .iter()
+                        .rev()
+                        .nth(1)
+                        .and_then(|node| node.node_name())
+                        .is_some_and(|name| name.to_utf8_lossy() == found.as_str()) =>
+                    {
+                        XmlStatus::MismatchedStart
                     }
                     quick_xml::Error::IllFormed(
                         IllFormedError::MismatchedEndTag { .. }
@@ -173,6 +195,21 @@ impl<'gc> Xml<'gc> {
                 error
             })?;
 
+            let event = match event {
+                CoalescedEvent::Text(text) => {
+                    Self::handle_text_cdata(
+                        avm1_unescape(&text)
+                            .map_err(|e| quick_xml::Error::Encoding(EncodingError::Utf8(e)))?
+                            .as_bytes(),
+                        ignore_white,
+                        &open_tags,
+                        activation,
+                    );
+                    continue;
+                }
+                CoalescedEvent::Event(event) => event,
+            };
+
             match event {
                 Event::Start(bs) => {
                     let child = XmlNode::from_start_event(activation, bs, self.id_map())?;
@@ -191,16 +228,6 @@ impl<'gc> Xml<'gc> {
                 }
                 Event::End(_) => {
                     open_tags.pop();
-                }
-                Event::Text(bt) => {
-                    Self::handle_text_cdata(
-                        avm1_unescape(&bt)
-                            .map_err(|e| quick_xml::Error::Encoding(EncodingError::Utf8(e)))?
-                            .as_bytes(),
-                        ignore_white,
-                        &open_tags,
-                        activation,
-                    );
                 }
                 Event::CData(bt) => {
                     // This is already unescaped
@@ -224,7 +251,12 @@ impl<'gc> Xml<'gc> {
                     let doctype = Some(AvmString::new(activation.gc(), doctype));
                     unlock!(Gc::write(activation.gc(), self.0), XmlData, doctype).set(doctype);
                 }
-                Event::Eof => break,
+                Event::Eof => {
+                    if open_tags.len() > 1 {
+                        self.0.status.set(XmlStatus::MismatchedStart);
+                    }
+                    break;
+                }
                 _ => {}
             }
         }
@@ -258,17 +290,27 @@ const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     "createTextNode" => method(create_text_node);
     "parseXML" => method(parse_xml);
     "load" => method(load);
+    "send" => method(send);
     "sendAndLoad" => method(send_and_load);
-    "onData" => method(on_data);
-    "getBytesLoaded" => method(get_bytes_loaded);
-    "getBytesTotal" => method(get_bytes_total);
+    "onData" => method(@As2 on_data);
+    "getBytesLoaded" => method(@As2 get_bytes_loaded);
+    "getBytesTotal" => method(@As2 get_bytes_total);
+    // TODO Looks like idMap is not a built-in property.
+    "idMap" => property(id_map);
+};
+
+/// Defined lazily by the constructor, see
+/// [`property_decl::define_lazy_proto_properties`].
+///
+/// TODO: In Flash Player, `contentType` and `ignoreWhite` are properties
+/// too.
+const LAZY_PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     "contentType" => value("application/x-www-form-urlencoded"; READ_ONLY);
     "docTypeDecl" => property(doc_type_decl; READ_ONLY);
     "ignoreWhite" => value(false);
+    "loaded" => property(loaded, set_loaded);
     "status" => property(status);
     "xmlDecl" => property(xml_decl);
-    // TODO Looks like idMap is not a built-in property.
-    "idMap" => property(id_map);
 };
 
 pub fn create_class<'gc>(
@@ -285,6 +327,20 @@ pub fn create_class<'gc>(
     class
 }
 
+/// Instantiate an AMF0 XML value without invoking the script-visible constructor.
+pub(crate) fn from_amf0<'gc>(activation: &mut Activation<'_, 'gc>, content: &str) -> Value<'gc> {
+    // Flash uses the current XML prototype, but bypasses a monkey-patched
+    // constructor (and any accessor installed on the constructor's prototype).
+    let resolved_prototype = activation.resolve_prototype([istr!("XML")]);
+    let object = Object::new(activation.strings(), resolved_prototype);
+    let content = Value::String(AvmString::new_utf8(activation.gc(), content));
+
+    // The constructor reads ignoreWhite from stored properties, so it does
+    // not invoke virtual accessors installed on XML.prototype. AMF0 treats
+    // constructor errors as an undefined value.
+    self::constructor(activation, object, &[content]).unwrap_or(Value::Undefined)
+}
+
 /// XML (document) constructor
 fn constructor<'gc>(
     activation: &mut Activation<'_, 'gc>,
@@ -296,13 +352,20 @@ fn constructor<'gc>(
     if let [text, ..] = args {
         let text = text.coerce_to_string(activation)?;
 
+        // Flash reads the stored value, without invoking virtual accessors
+        // installed on the XML prototype.
         let ignore_whitespace = this
-            .get(istr!("ignoreWhite"), activation)?
+            .get_stored(istr!("ignoreWhite"), activation)?
             .as_bool(activation.swf_version());
 
         if let Err(e) = xml.parse(activation, &text, ignore_whitespace) {
             avm_warn!(activation, "XML parsing error: {}", e);
         }
+    }
+
+    // Install lazy prototype properties only after reading ignoreWhite.
+    if let Some(Value::Object(proto)) = this.get_data(istr!("__proto__"), activation) {
+        property_decl::define_lazy_proto_properties(activation, proto, LAZY_PROTO_DECLS);
     }
 
     Ok(this.into())
@@ -381,27 +444,37 @@ fn parse_xml<'gc>(
     Ok(Value::Undefined)
 }
 
+fn send<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    _this: Object<'gc>,
+    _args: &[Value<'gc>],
+) -> Result<Value<'gc>, Error<'gc>> {
+    avm1_stub!(activation, "XML", "send");
+    Ok(true.into())
+}
+
 fn send_and_load<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Object<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
     let url_val = args.get(0).cloned().unwrap_or(Value::Undefined);
+    let url = url_val.coerce_to_string(activation)?;
 
-    if let Value::Null = url_val {
-        return Ok(Value::Undefined);
+    if this.as_display_object().is_some() {
+        return Ok(false.into());
     }
 
-    let target = match args.get(1) {
-        Some(&Value::Object(o)) => o,
-        _ => return Ok(Value::Undefined),
+    let data = Value::from(this).coerce_to_string(activation)?;
+
+    let target = args.get(1).and_then(|v| v.as_object_ignoring_clip());
+    let Some(target) = target.filter(|o| o.as_display_object().is_none()) else {
+        return Ok(false.into());
     };
 
-    if let NativeObject::Xml(xml) = this.native() {
-        let url = url_val.coerce_to_string(activation)?;
-        spawn_xml_fetch(activation, this, target, url, Some(xml.root()))?;
-    }
-    Ok(Value::Undefined)
+    spawn_xml_fetch(activation, target, url, Some(&data))?;
+
+    Ok(true.into())
 }
 
 fn load<'gc>(
@@ -417,7 +490,7 @@ fn load<'gc>(
 
     if let NativeObject::Xml(_) = this.native() {
         let url = url_val.coerce_to_string(activation)?;
-        spawn_xml_fetch(activation, this, this, url, None)?;
+        spawn_xml_fetch(activation, this, url, None)?;
 
         Ok(true.into())
     } else {
@@ -513,22 +586,50 @@ fn status<'gc>(
     Ok(Value::Undefined)
 }
 
-fn spawn_xml_fetch<'gc>(
+fn loaded<'gc>(
+    _activation: &mut Activation<'_, 'gc>,
+    this: Object<'gc>,
+    _args: &[Value<'gc>],
+) -> Result<Value<'gc>, Error<'gc>> {
+    if let NativeObject::Xml(xml) = this.native()
+        && let Some(value) = xml.0.loaded.get()
+    {
+        return Ok(value.into());
+    }
+
+    Ok(Value::Undefined)
+}
+
+fn set_loaded<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Object<'gc>,
+    args: &[Value<'gc>],
+) -> Result<Value<'gc>, Error<'gc>> {
+    if let NativeObject::Xml(xml) = this.native()
+        && let Some(value) = args.get(0)
+        && !matches!(value, Value::Undefined)
+    {
+        xml.0
+            .loaded
+            .set(Some(value.as_bool(activation.swf_version())));
+    }
+
+    Ok(Value::Undefined)
+}
+
+fn spawn_xml_fetch<'gc>(
+    activation: &mut Activation<'_, 'gc>,
     loader_object: Object<'gc>,
     url: AvmString<'gc>,
-    send_object: Option<XmlNode<'gc>>,
+    send_data: Option<&WStr>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let url = url.to_utf8_lossy().into_owned();
 
-    let request = if let Some(node) = send_object {
-        // Send `node` as string.
-        let string = node.into_string(activation)?;
+    let request = if let Some(data) = send_data {
         Request::post(
             url,
             Some((
-                string.to_utf8_lossy().into_owned().into_bytes(),
+                data.to_utf8_lossy().into_owned().into_bytes(),
                 "application/x-www-form-urlencoded".to_string(),
             )),
         )
@@ -538,43 +639,43 @@ fn spawn_xml_fetch<'gc>(
     };
 
     // Create hidden properties on object.
-    let bytes_loaded_string = istr!("_bytesLoaded");
-
-    if !this.has_property(activation, bytes_loaded_string) {
-        this.define_value(
-            activation.gc(),
-            bytes_loaded_string,
-            0.into(),
-            Attribute::DONT_DELETE | Attribute::DONT_ENUM,
-        );
-    } else {
-        this.set(bytes_loaded_string, 0, activation)?;
-    }
-
-    let bytes_total_string = istr!("_bytesTotal");
-
-    if !this.has_property(activation, bytes_total_string) {
-        this.define_value(
-            activation.gc(),
-            bytes_total_string,
-            Value::Undefined,
-            Attribute::DONT_DELETE | Attribute::DONT_ENUM,
-        );
-    } else {
-        this.set(bytes_total_string, Value::Undefined, activation)?;
-    }
-
     let loaded_string = istr!("loaded");
 
-    if !this.has_property(activation, loaded_string) {
-        this.define_value(
+    if !loader_object.has_property(activation, loaded_string) {
+        loader_object.define_value(
             activation.gc(),
             loaded_string,
             false.into(),
             Attribute::DONT_DELETE | Attribute::DONT_ENUM,
         );
     } else {
-        this.set(loaded_string, false, activation)?;
+        loader_object.set(loaded_string, false, activation)?;
+    }
+
+    let bytes_loaded_string = istr!("_bytesLoaded");
+
+    if !loader_object.has_property(activation, bytes_loaded_string) {
+        loader_object.define_value(
+            activation.gc(),
+            bytes_loaded_string,
+            0.into(),
+            Attribute::DONT_DELETE | Attribute::DONT_ENUM,
+        );
+    } else {
+        loader_object.set(bytes_loaded_string, 0, activation)?;
+    }
+
+    let bytes_total_string = istr!("_bytesTotal");
+
+    if !loader_object.has_property(activation, bytes_total_string) {
+        loader_object.define_value(
+            activation.gc(),
+            bytes_total_string,
+            Value::Undefined,
+            Attribute::DONT_DELETE | Attribute::DONT_ENUM,
+        );
+    } else {
+        loader_object.set(bytes_total_string, Value::Undefined, activation)?;
     }
 
     let future =

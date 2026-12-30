@@ -5,11 +5,13 @@ use crate::avm1::activation::Activation;
 use crate::avm1::error::Error;
 use crate::avm1::globals::bitmap_filter;
 use crate::avm1::globals::movie_clip::{new_rectangle, object_to_rectangle};
-use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
+use crate::avm1::property_decl::{
+    self, DeclContext, PropertyOrder, StaticDeclarations, SystemClass,
+};
 use crate::avm1::{Object, Value, globals};
 use crate::avm1_stub;
 use crate::display_object::{Avm1Button, TDisplayObject, TInteractiveObject};
-use crate::string::AvmString;
+use ruffle_macros::istr;
 
 macro_rules! button_getter {
     ($name:ident) => {
@@ -46,8 +48,12 @@ const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     "filters" => property(button_getter!(filters), button_setter!(set_filters); READ_ONLY | VERSION_8);
     "cacheAsBitmap" => property(button_getter!(cache_as_bitmap), button_setter!(set_cache_as_bitmap); READ_ONLY | VERSION_8);
     "blendMode" => property(button_getter!(blend_mode), button_setter!(set_blend_mode); READ_ONLY | VERSION_8);
+};
+
+/// Defined lazily by the constructor, see
+/// [`property_decl::define_lazy_proto_properties`].
+const LAZY_PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     // NOTE: `tabEnabled` is not a built-in property of Button.
-    // TODO tabIndex shouldn't be defined here
     "tabIndex" => property(button_getter!(tab_index), button_setter!(set_tab_index); VERSION_6);
 };
 
@@ -55,27 +61,45 @@ pub fn create_class<'gc>(
     context: &mut DeclContext<'_, 'gc>,
     super_proto: Object<'gc>,
 ) -> SystemClass<'gc> {
-    let class = context.empty_class(super_proto, PropertyOrder::PrototypeFirst);
+    let class = context.native_class(
+        constructor,
+        None,
+        super_proto,
+        PropertyOrder::PrototypeFirst,
+    );
     context.define_properties_on(class.proto, PROTO_DECLS(context));
     class
+}
+
+/// The constructor, also called on the objects of Button display objects.
+/// It's only observable by defining the lazily defined properties, which
+/// happens even for `new Button()` without a display object.
+fn constructor<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    this: Object<'gc>,
+    _args: &[Value<'gc>],
+) -> Result<Value<'gc>, Error<'gc>> {
+    if let Some(Value::Object(proto)) = this.get_data(istr!("__proto__"), activation) {
+        property_decl::define_lazy_proto_properties(activation, proto, LAZY_PROTO_DECLS);
+    }
+    Ok(this.into())
 }
 
 fn blend_mode<'gc>(
     this: Avm1Button<'gc>,
     activation: &mut Activation<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let mode = AvmString::new_utf8(activation.gc(), this.blend_mode().to_string());
-    Ok(mode.into())
+    Ok(this.blend_mode().to_avm1_value(activation))
 }
 
 fn set_blend_mode<'gc>(
     this: Avm1Button<'gc>,
-    _activation: &mut Activation<'_, 'gc>,
+    activation: &mut Activation<'_, 'gc>,
     value: Value<'gc>,
 ) -> Result<(), Error<'gc>> {
     // No-op if value is not a valid blend mode.
-    if let Some(mode) = value.as_blend_mode() {
-        this.set_blend_mode(mode.into());
+    if let Some(mode) = value.as_blend_mode(activation.context.player_version) {
+        this.set_blend_mode(mode);
     } else {
         tracing::error!("Unknown blend mode {value:?}");
     }
@@ -100,18 +124,7 @@ fn set_filters<'gc>(
     activation: &mut Activation<'_, 'gc>,
     value: Value<'gc>,
 ) -> Result<(), Error<'gc>> {
-    let mut filters = vec![];
-    if let Value::Object(value) = value {
-        for index in value.get_keys(activation, false).into_iter().rev() {
-            let filter_object = value
-                .get(index, activation)?
-                .coerce_to_object_or_bare(activation)?;
-            if let Some(filter) = bitmap_filter::avm1_to_filter(filter_object, activation.context) {
-                filters.push(filter);
-            }
-        }
-    }
-    this.set_filters(filters.into_boxed_slice());
+    this.set_filters(bitmap_filter::value_to_filters(activation, value)?);
     Ok(())
 }
 

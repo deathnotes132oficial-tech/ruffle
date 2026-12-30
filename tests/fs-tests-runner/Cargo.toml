@@ -5,14 +5,15 @@ edition.workspace = true
 homepage.workspace = true
 license.workspace = true
 repository.workspace = true
+rust-version.workspace = true
 version.workspace = true
 
 [lints]
 workspace = true
 
 [dependencies]
-regex = { workspace = true }
-libtest-mimic = { workspace = true }
-walkdir = { workspace = true }
 anyhow = { workspace = true }
+libtest-mimic = { workspace = true }
+regex = { workspace = true }
 vfs = { workspace = true }
+walkdir = { workspace = true }

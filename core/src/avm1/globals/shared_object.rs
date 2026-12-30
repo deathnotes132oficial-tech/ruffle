@@ -1,16 +1,17 @@
-use crate::avm1::amf::{deserialize_value, recursive_serialize};
+use crate::avm1::amf::{
+    Amf0ReferenceCache, DeserializationContext, deserialize_value,
+    serialize_shared_object_properties,
+};
 use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
 use crate::avm1::{Activation, Attribute, Error, NativeObject, Object, Value};
 use crate::avm1_stub;
 use crate::display_object::TDisplayObject;
+use crate::shared_object::local_shared_object_key;
 use crate::string::AvmString;
-use flash_lso::amf0::read::AMF0Decoder;
-use flash_lso::amf0::writer::Amf0Writer;
-use flash_lso::types::Lso;
+use flash_lso::amf0::writer::{Amf0Writer, CacheKey, ObjWriter};
+use flash_lso::types::{Lso, Value as AmfValue};
 use gc_arena::{Collect, Gc};
 use ruffle_macros::istr;
-use std::borrow::Cow;
-use std::collections::BTreeMap;
 
 #[derive(Default, Clone, Collect)]
 #[collect(require_static)]
@@ -31,24 +32,20 @@ impl SharedObject {
 }
 
 const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
-    "connect" => method(connect; DONT_ENUM | DONT_DELETE);
-    "send" => method(send; DONT_ENUM | DONT_DELETE);
-    "flush" => method(flush; DONT_ENUM | DONT_DELETE);
-    "close" => method(close; DONT_ENUM | DONT_DELETE);
-    "getSize" => method(get_size; DONT_ENUM | DONT_DELETE);
-    "setFps" => method(set_fps; DONT_ENUM | DONT_DELETE);
-    "clear" => method(clear; DONT_ENUM | DONT_DELETE);
-
-    // TODO Looks like onStatus & onSync are not built-in properties.
-    "onStatus" => method(on_status; DONT_ENUM | DONT_DELETE);
-    "onSync" => method(on_sync; DONT_ENUM | DONT_DELETE);
+    "connect" => method(connect; DONT_ENUM | DONT_DELETE | VERSION_6);
+    "send" => method(send; DONT_ENUM | DONT_DELETE | VERSION_6);
+    "flush" => method(flush; DONT_ENUM | DONT_DELETE | VERSION_6);
+    "close" => method(close; DONT_ENUM | DONT_DELETE | VERSION_6);
+    "getSize" => method(get_size; DONT_ENUM | DONT_DELETE | VERSION_6);
+    "setFps" => method(set_fps; DONT_ENUM | DONT_DELETE | VERSION_6);
+    "clear" => method(clear; DONT_ENUM | DONT_DELETE | VERSION_6);
 };
 
 const OBJECT_DECLS: StaticDeclarations = declare_static_properties! {
-    "deleteAll" => method(delete_all; DONT_ENUM);
-    "getDiskUsage" => method(get_disk_usage; DONT_ENUM);
-    "getLocal" => method(get_local);
-    "getRemote" => method(get_remote);
+    "deleteAll" => method(@As2 delete_all; DONT_ENUM);
+    "getDiskUsage" => method(@As2 get_disk_usage; DONT_ENUM);
+    "getLocal" => method(@As2 get_local);
+    "getRemote" => method(@As2 get_remote);
 };
 
 pub fn create_class<'gc>(
@@ -83,37 +80,100 @@ fn get_disk_usage<'gc>(
 fn deserialize_lso<'gc>(
     activation: &mut Activation<'_, 'gc>,
     lso: &Lso,
-    decoder: &AMF0Decoder,
-) -> Result<Object<'gc>, Error<'gc>> {
+) -> Result<Option<Object<'gc>>, Error<'gc>> {
     let obj = Object::new(
         &activation.context.strings,
         Some(activation.prototypes().object),
     );
 
-    let mut reference_cache = BTreeMap::default();
+    // Only resolve Date when the saved data actually contains an AMF0 Date.
+    // Looking it up can invoke a script-visible getter.
+    let date_constructor = if lso
+        .body
+        .iter()
+        .any(|child| amf0_value_contains_date(child.value()))
+    {
+        let global = activation.global_object();
+        let date_binding = global.get(istr!("Date"), activation)?;
+        match date_binding {
+            Value::Object(constructor) => match constructor.as_function() {
+                Some(function) if function.is_native() => Some(constructor),
+                // Flash declines to load an LSO containing Dates when Date is
+                // replaced by a script-defined constructor.
+                Some(_) => return Ok(None),
+                None => None,
+            },
+            _ => None,
+        }
+    } else {
+        None
+    };
 
+    let mut reference_cache = Amf0ReferenceCache::default();
+
+    // The flattened LSO body omits SharedObject.data itself, but Flash Player
+    // still reserves reference-table slot 0 for that implicit root object.
+    reference_cache.insert(obj.into(), DeserializationContext::SharedObject);
+
+    let mut deferred_dates = Vec::new();
     for child in &lso.body {
         obj.define_value(
             activation.gc(),
             AvmString::new_utf8(activation.gc(), &child.name),
-            deserialize_value(activation, child.value(), decoder, &mut reference_cache),
+            deserialize_value(
+                activation,
+                child.value(),
+                &mut reference_cache,
+                DeserializationContext::SharedObject,
+                &mut deferred_dates,
+                date_constructor,
+            ),
             Attribute::empty(),
         );
     }
 
-    Ok(obj)
+    Ok(Some(obj))
 }
 
-fn new_lso<'gc>(activation: &mut Activation<'_, 'gc>, name: &str, data: Object<'gc>) -> Lso {
+fn amf0_value_contains_date(value: &AmfValue) -> bool {
+    match value {
+        AmfValue::Date { .. } => true,
+        AmfValue::ECMAArray { data, .. } => data
+            .elements
+            .iter()
+            .any(|entry| amf0_value_contains_date(entry.value())),
+        AmfValue::StrictArray { values, .. } => values.iter().any(amf0_value_contains_date),
+        AmfValue::Object { data, .. } => data
+            .elements
+            .iter()
+            .any(|entry| amf0_value_contains_date(entry.value())),
+        _ => false,
+    }
+}
+
+fn new_lso<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    name: &str,
+    data: Object<'gc>,
+) -> (Lso, Option<Error<'gc>>) {
     let mut w = Amf0Writer::default();
-    recursive_serialize(activation, data, &mut w);
-    w.commit_lso(
+
+    // SharedObject.data is the first value in Flash Player's AMF0 reference
+    // table, even though its properties are written directly into the LSO body.
+    // Reserve its slot so child objects use the same indices as Flash Player.
+    let root_reference = w.make_reference();
+    w.cache_add(CacheKey::from_ptr(data.as_ptr()), root_reference);
+
+    let deferred_error = serialize_shared_object_properties(activation, data, &mut w);
+    let lso = w.commit_lso(
         &name
             .split('/')
             .next_back()
             .map(|e| e.to_string())
             .unwrap_or_else(|| "<unknown>".to_string()),
-    )
+    );
+
+    (lso, deferred_error)
 }
 
 fn get_local<'gc>(
@@ -121,114 +181,27 @@ fn get_local<'gc>(
     _this: Object<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    // TODO: It appears that Flash does some kind of escaping here:
-    // the name "foo\uD800" correspond to a file named "fooE#FB#FB#D.sol".
-
     let name = args
         .get(0)
         .unwrap_or(&Value::Undefined)
         .coerce_to_string(activation)?;
-    let name = name.to_utf8_lossy();
-
-    const INVALID_CHARS: &str = "~%&\\;:\"',<>?# ";
-    if name.contains(|c| INVALID_CHARS.contains(c)) {
-        tracing::error!("SharedObject::get_local: Invalid character in name");
-        return Ok(Value::Null);
-    }
+    let local_path = if let Some(Value::String(local_path)) = args.get(1) {
+        Some(local_path.to_utf8_lossy())
+    } else {
+        None
+    };
+    // Only the boolean `true` is secure, other values aren't converted.
+    let secure = matches!(args.get(2), Some(Value::Bool(true)));
 
     let movie = activation.base_clip().movie();
-
-    let mut movie_url = if let Ok(url) = url::Url::parse(movie.url()) {
-        url
-    } else {
-        tracing::error!("SharedObject::get_local: Unable to parse movie URL");
+    let Some(full_name) = local_shared_object_key(
+        movie.url(),
+        &name.to_utf8_lossy(),
+        local_path.as_deref(),
+        secure,
+    ) else {
         return Ok(Value::Null);
     };
-    movie_url.set_query(None);
-    movie_url.set_fragment(None);
-
-    let secure = args
-        .get(2)
-        .unwrap_or(&Value::Undefined)
-        .as_bool(activation.swf_version());
-
-    // Secure parameter disallows using the shared object from non-HTTPS.
-    if secure && movie_url.scheme() != "https" {
-        tracing::warn!(
-            "SharedObject.get_local: Tried to load a secure shared object from non-HTTPS origin"
-        );
-        return Ok(Value::Null);
-    }
-
-    // Shared objects are sandboxed per-domain.
-    // By default, they are keyed based on the SWF URL, but the `localHost` parameter can modify this path.
-    let mut movie_path = movie_url.path();
-    // Remove leading/trailing slashes.
-    movie_path = movie_path.strip_prefix('/').unwrap_or(movie_path);
-    movie_path = movie_path.strip_suffix('/').unwrap_or(movie_path);
-
-    let movie_host = if movie_url.scheme() == "file" {
-        // Remove drive letter on Windows (TODO: move this logic into DiskStorageBackend?)
-        if let [_, b':', b'/', ..] = movie_path.as_bytes() {
-            movie_path = &movie_path[3..];
-        }
-        "localhost"
-    } else {
-        movie_url.host_str().unwrap_or_default()
-    };
-
-    let local_path = if let Some(Value::String(local_path)) = args.get(1) {
-        // Empty local path always fails.
-        if local_path.is_empty() {
-            return Ok(Value::Null);
-        }
-
-        // Remove leading/trailing slashes.
-        let mut local_path = local_path.to_utf8_lossy();
-        if local_path.ends_with('/') {
-            match &mut local_path {
-                Cow::Owned(p) => {
-                    p.pop();
-                }
-                Cow::Borrowed(p) => *p = &p[..p.len() - 1],
-            }
-        }
-        if local_path.starts_with('/') {
-            match &mut local_path {
-                Cow::Owned(p) => {
-                    p.remove(0);
-                }
-                Cow::Borrowed(p) => *p = &p[1..],
-            }
-        }
-
-        // Verify that local_path is a prefix of the SWF path.
-        if movie_path.starts_with(local_path.as_ref())
-            && (local_path.is_empty()
-                || movie_path.len() == local_path.len()
-                || movie_path[local_path.len()..].starts_with('/'))
-        {
-            local_path
-        } else {
-            tracing::warn!("SharedObject.get_local: localPath parameter does not match SWF path");
-            return Ok(Value::Null);
-        }
-    } else {
-        Cow::Borrowed(movie_path)
-    };
-
-    // Final SO path: foo.com/folder/game.swf/SOName
-    // SOName may be a path containing slashes. In this case, prefix with # to mimic Flash Player behavior.
-    let prefix = if name.contains('/') { "#" } else { "" };
-    let full_name = format!("{movie_host}/{local_path}/{prefix}{name}");
-
-    // Avoid any paths with `..` to prevent SWFs from crawling the file system on desktop.
-    // Flash will generally fail to save shared objects with a path component starting with `.`,
-    // so let's disallow them altogether.
-    if full_name.split('/').any(|s| s.starts_with('.')) {
-        tracing::error!("SharedObject.get_local: Invalid path with .. segments");
-        return Ok(Value::Null);
-    }
 
     // Check if this is referencing an existing shared object
     if let Some(so) = activation.context.avm1_shared_objects.get(&full_name) {
@@ -236,34 +209,35 @@ fn get_local<'gc>(
     }
 
     // Data property only should exist when created with getLocal/Remote
-    let constructor = activation.prototypes().shared_object_constructor;
-    let this = constructor
-        .construct(activation, &[])?
-        .coerce_to_object_or_bare(activation)?;
+    let class_path = [istr!("SharedObject")];
+    let Value::Object(this) = activation.instantiate_class_as_script(class_path, &[])? else {
+        return Ok(Value::Null);
+    };
 
     // Set the internal name
     if let NativeObject::SharedObject(shared_object) = this.native() {
         shared_object.borrow_mut().set_name(full_name.clone());
     }
 
-    let mut data = Value::Undefined;
-
     // Load the data object from storage if it existed prior
-    if let Some(saved) = activation.context.storage.get(&full_name) {
-        let mut reader = flash_lso::read::Reader::default();
-        if let Ok(lso) = reader.parse(&saved) {
-            data = deserialize_lso(activation, &lso, &reader.amf0_decoder)?.into();
-        }
-    }
+    let saved = activation.context.storage.get(&full_name);
+    let lso = saved.and_then(|saved| flash_lso::read::Reader::default().parse(&saved).ok());
 
-    if data == Value::Undefined {
+    let data = match lso {
+        Some(lso) => {
+            let Some(data) = deserialize_lso(activation, &lso)? else {
+                // A rejected LSO must not produce or cache a SharedObject.
+                return Ok(Value::Undefined);
+            };
+            Value::from(data)
+        }
         // No data; create a fresh data object.
-        data = Object::new(
+        None => Object::new(
             &activation.context.strings,
             Some(activation.prototypes().object),
         )
-        .into();
-    }
+        .into(),
+    };
 
     this.define_value(activation.gc(), istr!("data"), data, Attribute::DONT_DELETE);
 
@@ -335,15 +309,17 @@ pub(crate) fn flush<'gc>(
     let data = this
         .get(istr!("data"), activation)?
         .coerce_to_object_or_bare(activation)?;
-    let mut lso = new_lso(activation, &name, data);
+    let (mut lso, deferred_error) = new_lso(activation, &name, data);
     flash_lso::write::write_to_bytes(&mut lso).unwrap_or_default();
     // Flash does not write empty LSOs to disk
-    if lso.body.is_empty() {
+    let result = if lso.body.is_empty() {
         Ok(true.into())
     } else {
         let bytes = flash_lso::write::write_to_bytes(&mut lso).unwrap_or_default();
         Ok(activation.context.storage.put(&name, &bytes).into())
-    }
+    };
+
+    deferred_error.map_or(result, Err)
 }
 
 fn get_size<'gc>(
@@ -358,7 +334,11 @@ fn get_size<'gc>(
     let data = this
         .get(istr!("data"), activation)?
         .coerce_to_object_or_bare(activation)?;
-    let mut lso = new_lso(activation, &name, data);
+    let (mut lso, deferred_error) = new_lso(activation, &name, data);
+
+    if let Some(error) = deferred_error {
+        return Err(error);
+    }
     // Flash returns 0 for empty LSOs, but the actual number of bytes (including the header) otherwise
     if lso.body.is_empty() {
         Ok(0.into())
@@ -383,24 +363,6 @@ fn set_fps<'gc>(
     _args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
     avm1_stub!(activation, "SharedObject", "setFps");
-    Ok(Value::Undefined)
-}
-
-fn on_status<'gc>(
-    activation: &mut Activation<'_, 'gc>,
-    _this: Object<'gc>,
-    _args: &[Value<'gc>],
-) -> Result<Value<'gc>, Error<'gc>> {
-    avm1_stub!(activation, "SharedObject", "onStatus");
-    Ok(Value::Undefined)
-}
-
-fn on_sync<'gc>(
-    activation: &mut Activation<'_, 'gc>,
-    _this: Object<'gc>,
-    _args: &[Value<'gc>],
-) -> Result<Value<'gc>, Error<'gc>> {
-    avm1_stub!(activation, "SharedObject", "onSync");
     Ok(Value::Undefined)
 }
 

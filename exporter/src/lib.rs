@@ -31,9 +31,8 @@ fn take_screenshot(
 
     for i in 0..totalframes {
         progress.set_message(format!(
-            "{} frame {}",
-            swf_path.file_stem().unwrap().to_string_lossy(),
-            i
+            "{} frame {i}",
+            swf_path.file_stem().unwrap().to_string_lossy()
         ));
 
         movie_export.run_frame();
@@ -43,10 +42,7 @@ fn take_screenshot(
                 Ok(image) => result.push(image),
                 Err(e) => {
                     return Err(anyhow!(
-                        "Unable to capture frame {} of {:?}: {:?}",
-                        i,
-                        swf_path,
-                        e
+                        "Unable to capture frame {i} of {swf_path:?}: {e:?}"
                     ));
                 }
             }
@@ -175,11 +171,7 @@ fn capture_multiple_swfs(exporter: &Exporter, opt: &Opt) -> Result<()> {
         if let Ok(frames) =
             take_screenshot(exporter, file.path(), opt.frames, opt.skipframes, &progress)
         {
-            let mut relative_path = file
-                .path()
-                .strip_prefix(&opt.swf)
-                .unwrap_or_else(|_| file.path())
-                .to_path_buf();
+            let mut relative_path = file.path().trim_prefix(&opt.swf).to_path_buf();
 
             if frames.len() == 1 {
                 let mut destination: PathBuf = (&output).into();

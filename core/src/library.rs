@@ -8,17 +8,18 @@ use crate::backend::audio::{AudioBackend, SoundHandle};
 use crate::character::Character;
 use crate::memory_report::LibraryMemoryUsage;
 
-use crate::display_object::{Bitmap, DisplayObjectWeak, Graphic, MorphShape, Text};
+use crate::display_object::{
+    Bitmap, DisplayObject, DisplayObjectWeak, Graphic, MorphShape, Text,
+};
 use crate::font::{Font, FontDescriptor, FontLike, FontQuery, FontType};
-use crate::prelude::*;
 use crate::string::AvmString;
-use crate::tag_utils::{SwfMovie, SwfMovieWeak};
+use crate::tag_utils::{SwfMovie, SwfMovieWeak, SwfSlice};
 use gc_arena::collect::Trace;
 use gc_arena::{Collect, Finalization, Gc, GcWeak, Mutation};
 use ruffle_render::backend::RenderBackend;
 use ruffle_render::bitmap::BitmapHandle;
-use ruffle_render::utils::remove_invalid_jpeg_data;
 use ruffle_wstr::{WStr, WString};
+use swf::CharacterId;
 
 use crate::backend::ui::{FontDefinition, UiBackend};
 use crate::font::DefaultFont;
@@ -195,7 +196,7 @@ pub struct MovieLibrary<'gc> {
     characters: HashMap<CharacterId, Character<'gc>>,
     export_characters: Avm1PropertyMap<'gc, CharacterId>,
     imported_assets: HashMap<AvmString<'gc>, CharacterId>,
-    jpeg_tables: Option<Vec<u8>>,
+    jpeg_tables: Option<SwfSlice>,
     fonts: FontMap<'gc>,
     avm2_domain: Option<Avm2Domain<'gc>>,
 
@@ -466,16 +467,24 @@ impl<'gc> MovieLibrary<'gc> {
         self.export_characters.insert(export_name, id, false);
     }
 
-    pub fn register_font_name(&mut self, character_id: u16, font_name: &str) {
+    pub fn register_font_name(
+        &mut self,
+        character_id: u16,
+        font_name: &str,
+        is_bold: bool,
+        is_italic: bool,
+    ) {
         let Some(Character::Font(font)) = self.character_by_id(character_id) else {
             return;
         };
 
-        let descriptor = FontDescriptor::from_parts(
-            font_name,
-            font.descriptor().bold(),
-            font.descriptor().italic(),
-        );
+        let (is_bold, is_italic) = if font.is_define_font_1() {
+            (is_bold, is_italic)
+        } else {
+            // Fonts from other tags keep their own style flags.
+            (font.descriptor().bold(), font.descriptor().italic())
+        };
+        let descriptor = FontDescriptor::from_parts(font_name, is_bold, is_italic);
         self.fonts.register_with_descriptor(font, &descriptor);
     }
 
@@ -623,7 +632,7 @@ impl<'gc> MovieLibrary<'gc> {
         }
     }
 
-    pub fn set_jpeg_tables(&mut self, data: &[u8]) {
+    pub fn set_jpeg_tables(&mut self, data: SwfSlice) {
         if self.jpeg_tables.is_some() {
             // SWF spec says there should only be one JPEGTables tag.
             // TODO: What is the behavior when there are multiples?
@@ -632,15 +641,11 @@ impl<'gc> MovieLibrary<'gc> {
         }
         // Some SWFs have a JPEGTables tag with 0 length; ignore these.
         // (Does this happen when there is only a single DefineBits tag?)
-        self.jpeg_tables = if data.is_empty() {
-            None
-        } else {
-            Some(remove_invalid_jpeg_data(data).to_vec())
-        }
+        self.jpeg_tables = if data.is_empty() { None } else { Some(data) }
     }
 
-    pub fn jpeg_tables(&self) -> Option<&[u8]> {
-        self.jpeg_tables.as_ref().map(|data| &data[..])
+    pub fn jpeg_tables(&self) -> Option<SwfSlice> {
+        self.jpeg_tables.clone()
     }
 
     pub fn set_avm2_domain(&mut self, avm2_domain: Avm2Domain<'gc>) {
@@ -1059,7 +1064,7 @@ impl<'gc> Library<'gc> {
             let name = &query.name;
             let is_bold = query.is_bold;
             let is_italic = query.is_italic;
-            warn!("Unknown device font \"{name}\" (bold: {is_bold}, italic: {is_italic})");
+            tracing::warn!("Unknown device font \"{name}\" (bold: {is_bold}, italic: {is_italic})");
         }
 
         None
@@ -1157,7 +1162,7 @@ impl<'gc> Library<'gc> {
         match definition {
             FontDefinition::SwfTag(tag, encoding) => {
                 let font =
-                    Font::from_swf_tag(gc_context, renderer, tag, encoding, FontType::Device);
+                    Font::from_font2_tag(gc_context, renderer, tag, encoding, FontType::Device);
                 let name = font.descriptor().name().to_owned();
                 let is_bold = font.descriptor().bold();
                 let is_italic = font.descriptor().italic();
@@ -1183,7 +1188,7 @@ impl<'gc> Library<'gc> {
                     );
                     self.device_fonts.register(font);
                 } else {
-                    warn!("Failed to load device font from file");
+                    tracing::warn!("Failed to load device font from file");
                 }
             }
             FontDefinition::ExternalRenderer {

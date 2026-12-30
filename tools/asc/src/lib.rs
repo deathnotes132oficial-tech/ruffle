@@ -33,12 +33,18 @@ impl AscConfig {
     }
 }
 
-pub fn run_asc(config: AscConfig) -> anyhow::Result<()> {
-    let asc_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("asc.jar");
+pub fn jar_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("asc.jar")
+}
 
+pub fn run_asc(config: AscConfig) -> anyhow::Result<()> {
     let mut cli_args: Vec<String> = vec![
+        // asc only runs for a fraction of a second, so the optimizing JIT
+        // compiler and the parallel GC threads cost more than they save.
+        "-XX:TieredStopAtLevel=1".to_string(),
+        "-XX:+UseSerialGC".to_string(),
         "-classpath".to_string(),
-        asc_path.to_string_lossy().into_owned(),
+        jar_path().to_string_lossy().into_owned(),
         config
             .custom_main_class
             .unwrap_or_else(|| "macromedia.asc.embedding.Main".to_string()),

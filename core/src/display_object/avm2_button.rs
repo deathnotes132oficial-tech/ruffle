@@ -1,5 +1,3 @@
-use super::container::dispatch_added_to_stage_event;
-use super::dispatch_added_event_only;
 use super::interactive::Avm2MousePick;
 use crate::avm1::Object as Avm1Object;
 use crate::avm2::{
@@ -10,14 +8,18 @@ use crate::backend::audio::AudioManager;
 use crate::backend::ui::MouseCursor;
 use crate::context::{RenderContext, UpdateContext};
 use crate::display_object::avm1_button::{ButtonState, ButtonTracking};
-use crate::display_object::container::{dispatch_added_event, dispatch_removed_event};
+use crate::display_object::container::{
+    TDisplayObjectContainer, dispatch_added_event, dispatch_added_event_only,
+    dispatch_added_to_stage_event, dispatch_removed_event,
+};
 use crate::display_object::interactive::{InteractiveObjectBase, TInteractiveObject};
-use crate::display_object::{BoundsMode, DisplayObjectBase, MovieClip};
+use crate::display_object::{
+    BoundsMode, DisplayObject, DisplayObjectBase, HitTestOptions, MovieClip, TDisplayObject,
+};
 use crate::events::{ClipEvent, ClipEventResult};
 use crate::frame_lifecycle::{
     broadcast_frame_constructed, broadcast_frame_exited, catchup_display_object_to_frame,
 };
-use crate::prelude::*;
 use crate::tag_utils::SwfMovie;
 use crate::vminterface::Instantiator;
 use core::fmt;
@@ -27,7 +29,9 @@ use gc_arena::lock::Lock;
 use gc_arena::{Collect, Finalization, Gc, Mutation};
 use ruffle_common::utils::HasPrefixField;
 use ruffle_render::filters::Filter;
+use ruffle_render::matrix::Matrix;
 use std::cell::{Cell, RefCell};
+use swf::{CharacterId, Point, Rectangle, Twips};
 
 #[derive(Clone, Collect, Copy)]
 #[collect(no_drop)]
@@ -248,9 +252,7 @@ impl<'gc> Avm2Button<'gc> {
         // this would be done in the `DisplayObject` constructor, but SimpleButton does
         // not have children in the normal DisplayObjectContainer sense.
 
-        if children.len() == 1 {
-            let child = children.first().cloned().unwrap().0;
-
+        if let &[(child, _)] = children.as_slice() {
             child.set_parent(context, Some(self.into()));
             child.post_instantiation(context, None, Instantiator::Movie, false);
             catchup_display_object_to_frame(context, child);
@@ -341,7 +343,7 @@ impl<'gc> Avm2Button<'gc> {
         state: swf::ButtonState,
         child: Option<DisplayObject<'gc>>,
     ) {
-        let child_was_on_stage = child.map(|c| c.is_on_stage(context)).unwrap_or(false);
+        let child_was_on_stage = child.is_some_and(|c| c.is_on_stage(context));
         let old_state_child = self.get_state_child(state);
         let is_cur_state = swf::ButtonState::from(self.0.state.get()) == state;
 

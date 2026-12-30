@@ -1,0 +1,19 @@
+// See test.as.
+Swf(
+    version: 8,
+    frame_rate: 12,
+    tags: [
+        FileAttributes(),
+        SetBackgroundColor("#FFFFFF"),
+
+        // Frame 1
+        DoAction(Rascal(file: "test.as")),
+        DefineButton2(id: 1, records: []),
+        ShowFrame,
+
+        // Frame 2
+        PlaceObject2(depth: 1, character: 1, name: "b"),
+        ShowFrame,
+        End,
+    ],
+)

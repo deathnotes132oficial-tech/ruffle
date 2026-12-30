@@ -4,7 +4,7 @@ use crate::{
     tag_code::TagCode,
     types::*,
 };
-use bitstream_io::BitWrite;
+use bitter::{BigEndianWriter, BitWriter as TBitWriter};
 use std::cmp::max;
 use std::io::{self, Write};
 
@@ -41,6 +41,13 @@ pub fn write_swf<W: Write>(header: &Header, tags: &[Tag<'_>], output: W) -> Resu
         writer.write_tag_list(tags)?;
     }
     write_swf_raw_tags(header, &swf_body, output)
+}
+
+/// Writes a single tag, including its header, to an output stream.
+///
+/// Unlike [`write_swf`], no implicit `End` tag is appended.
+pub fn write_tag<W: Write>(tag: &Tag<'_>, swf_version: u8, output: W) -> Result<()> {
+    Writer::new(output, swf_version).write_tag(tag)
 }
 
 /// Writes a SWF to the output stream, where the tag list has already been serialized to bytes.
@@ -156,84 +163,73 @@ pub trait SwfWriteExt {
     }
 }
 
-pub struct BitWriter<W: Write> {
-    bits: bitstream_io::BitWriter<W, bitstream_io::BigEndian>,
+pub(crate) struct BitWriter<W: Write> {
+    bits: BigEndianWriter<W>,
 }
 
 impl<W: Write> BitWriter<W> {
     #[inline]
-    fn write_bit(&mut self, bit: bool) -> io::Result<()> {
+    pub(crate) fn write_bit(&mut self, bit: bool) -> io::Result<()> {
         self.bits.write_bit(bit)
     }
 
     /// A variant of `write_ubits` for when the number of bits to write is
     /// a *c*ompile-*t*ime constant. This should be more efficient.
     #[inline]
-    fn write_ubits_ct<const NUM_BITS: u32>(&mut self, n: u32) -> io::Result<()> {
-        if NUM_BITS > 0 {
-            self.bits.write::<NUM_BITS, u32>(n)
-        } else {
-            Ok(())
-        }
+    pub(crate) fn write_ubits_ct<const NUM_BITS: u32>(&mut self, n: u32) -> io::Result<()> {
+        const { assert!(NUM_BITS <= u32::BITS) };
+        self.bits.write_bits(NUM_BITS, n.into())
     }
 
     /// If `num_bits` is a compile-time constant, consider `write_ubits_ct` instead.
     #[inline]
-    fn write_ubits(&mut self, num_bits: u32, n: u32) -> io::Result<()> {
-        if num_bits > 0 {
-            self.bits.write_var(num_bits, n)
-        } else {
-            Ok(())
-        }
+    pub(crate) fn write_ubits(&mut self, num_bits: u32, n: u32) -> io::Result<()> {
+        debug_assert!(num_bits <= u32::BITS);
+        self.bits.write_bits(num_bits, n.into())
     }
 
     #[inline]
-    fn write_sbits(&mut self, num_bits: u32, n: i32) -> io::Result<()> {
-        if num_bits > 0 {
-            self.bits.write_signed_var(num_bits, n)
-        } else {
-            Ok(())
-        }
+    pub(crate) fn write_sbits(&mut self, num_bits: u32, n: i32) -> io::Result<()> {
+        debug_assert!(num_bits <= i32::BITS);
+        self.bits.write_signed_bits(num_bits, n.into())
     }
 
     #[inline]
-    fn write_sbits_fixed8(&mut self, num_bits: u32, n: Fixed8) -> io::Result<()> {
-        self.write_sbits(num_bits, n.get().into())
+    pub(crate) fn write_sbits_fixed8(&mut self, num_bits: u32, n: Fixed8) -> io::Result<()> {
+        debug_assert!(num_bits <= u16::BITS);
+        self.bits.write_signed_bits(num_bits, n.get().into())
     }
 
     #[inline]
-    fn write_sbits_twips(&mut self, num_bits: u32, twips: Twips) -> io::Result<()> {
-        self.write_sbits(num_bits, twips.get())
+    pub(crate) fn write_sbits_twips(&mut self, num_bits: u32, twips: Twips) -> io::Result<()> {
+        debug_assert!(num_bits <= i32::BITS);
+        self.bits.write_signed_bits(num_bits, twips.get().into())
     }
 
     #[inline]
-    fn write_fbits(&mut self, num_bits: u32, n: Fixed16) -> io::Result<()> {
-        self.write_sbits(num_bits, n.get())
+    pub(crate) fn write_fbits(&mut self, num_bits: u32, n: Fixed16) -> io::Result<()> {
+        debug_assert!(num_bits <= i32::BITS);
+        self.bits.write_signed_bits(num_bits, n.get().into())
     }
 
     #[inline]
-    fn flush(&mut self) -> io::Result<()> {
-        self.bits.byte_align()
-    }
-
-    #[inline]
-    fn writer(&mut self) -> &mut W {
-        let _ = self.bits.flush();
-        self.bits.writer().unwrap()
+    pub(crate) fn writer(&mut self) -> io::Result<&mut W> {
+        // This aligns the writer to a byte boundary.
+        TBitWriter::flush(&mut self.bits)?;
+        Ok(self.bits.get_mut())
     }
 }
 
 impl<W: Write> Drop for BitWriter<W> {
     #[inline]
     fn drop(&mut self) {
-        let _ = self.flush();
-        let _ = self.bits.flush();
+        let _ = TBitWriter::flush(&mut self.bits);
     }
 }
 
-struct Writer<W: Write> {
-    pub output: W,
-    pub version: u8,
+pub(crate) struct Writer<W: Write> {
+    pub(crate) output: W,
+    pub(crate) version: u8,
 }
 
 impl<W: Write> SwfWriteExt for Writer<W> {
@@ -244,19 +240,19 @@ impl<W: Write> SwfWriteExt for Writer<W> {
 }
 
 impl<W: Write> Writer<W> {
-    fn new(output: W, version: u8) -> Self {
+    pub(crate) fn new(output: W, version: u8) -> Self {
         Self { output, version }
     }
 
     #[inline]
-    fn bits(&mut self) -> BitWriter<&mut W> {
+    pub(crate) fn bits(&mut self) -> BitWriter<&mut W> {
         BitWriter {
-            bits: bitstream_io::BitWriter::new(&mut self.output),
+            bits: BigEndianWriter::new(&mut self.output),
         }
     }
 
     #[inline]
-    fn write_fixed8(&mut self, n: Fixed8) -> io::Result<()> {
+    pub(crate) fn write_fixed8(&mut self, n: Fixed8) -> io::Result<()> {
         self.write_i16(n.get())
     }
 
@@ -280,7 +276,7 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
-    fn write_rectangle(&mut self, rectangle: &Rectangle<Twips>) -> Result<()> {
+    pub(crate) fn write_rectangle(&mut self, rectangle: &Rectangle<Twips>) -> Result<()> {
         let num_bits = [
             rectangle.x_min,
             rectangle.x_max,
@@ -300,19 +296,19 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
-    fn write_character_id(&mut self, id: CharacterId) -> Result<()> {
+    pub(crate) fn write_character_id(&mut self, id: CharacterId) -> Result<()> {
         self.write_u16(id)?;
         Ok(())
     }
 
-    fn write_rgb(&mut self, color: Color) -> Result<()> {
+    pub(crate) fn write_rgb(&mut self, color: Color) -> Result<()> {
         self.write_u8(color.r)?;
         self.write_u8(color.g)?;
         self.write_u8(color.b)?;
         Ok(())
     }
 
-    fn write_rgba(&mut self, color: Color) -> Result<()> {
+    pub(crate) fn write_rgba(&mut self, color: Color) -> Result<()> {
         self.write_u8(color.r)?;
         self.write_u8(color.g)?;
         self.write_u8(color.b)?;
@@ -320,77 +316,27 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
-    fn write_color_transform_no_alpha(&mut self, color_transform: &ColorTransform) -> Result<()> {
-        // TODO: Assert that alpha is 1.0?
-        let has_mult = !color_transform.r_multiply.is_one()
-            || !color_transform.g_multiply.is_one()
-            || !color_transform.b_multiply.is_one();
-        let has_add =
-            color_transform.r_add != 0 || color_transform.g_add != 0 || color_transform.b_add != 0;
-        let multiply = [
-            color_transform.r_multiply,
-            color_transform.g_multiply,
-            color_transform.b_multiply,
-        ];
-        let add = [
-            color_transform.a_add,
-            color_transform.g_add,
-            color_transform.b_add,
-            color_transform.a_add,
-        ];
-        let mut bits = self.bits();
-        bits.write_bit(has_mult)?;
-        bits.write_bit(has_add)?;
-        let mut num_bits = if has_mult {
-            multiply
-                .iter()
-                .map(|n| count_sbits(n.get().into()))
-                .max()
-                .unwrap()
-        } else {
-            0
-        };
-        if has_add {
-            num_bits = max(
-                num_bits,
-                add.iter().map(|n| count_sbits((*n).into())).max().unwrap(),
-            );
-        }
-        bits.write_ubits_ct::<4>(num_bits)?;
-        if has_mult {
-            bits.write_sbits_fixed8(num_bits, color_transform.r_multiply)?;
-            bits.write_sbits_fixed8(num_bits, color_transform.g_multiply)?;
-            bits.write_sbits_fixed8(num_bits, color_transform.b_multiply)?;
-        }
-        if has_add {
-            bits.write_sbits(num_bits, color_transform.r_add.into())?;
-            bits.write_sbits(num_bits, color_transform.g_add.into())?;
-            bits.write_sbits(num_bits, color_transform.b_add.into())?;
-        }
-        Ok(())
-    }
-
-    fn write_color_transform(&mut self, color_transform: &ColorTransform) -> Result<()> {
-        let has_mult = !color_transform.r_multiply.is_one()
-            || !color_transform.g_multiply.is_one()
-            || !color_transform.b_multiply.is_one()
-            || !color_transform.a_multiply.is_one();
-        let has_add = color_transform.r_add != 0
-            || color_transform.g_add != 0
-            || color_transform.b_add != 0
-            || color_transform.a_add != 0;
-        let multiply = [
+    fn write_color_transform(
+        &mut self,
+        color_transform: &ColorTransform,
+        has_alpha: bool,
+    ) -> Result<()> {
+        // TODO: Assert that alpha is 1.0 when `has_alpha` is false?
+        let num_channels = if has_alpha { 4 } else { 3 };
+        let multiply = &[
             color_transform.r_multiply,
             color_transform.g_multiply,
             color_transform.b_multiply,
             color_transform.a_multiply,
-        ];
-        let add = [
+        ][..num_channels];
+        let add = &[
             color_transform.r_add,
             color_transform.g_add,
             color_transform.b_add,
             color_transform.a_add,
-        ];
+        ][..num_channels];
+        let has_mult = multiply.iter().any(|n| !n.is_one());
+        let has_add = add.iter().any(|&n| n != 0);
         let mut bits = self.bits();
         bits.write_bit(has_add)?;
         bits.write_bit(has_mult)?;
@@ -411,21 +357,19 @@ impl<W: Write> Writer<W> {
         }
         bits.write_ubits_ct::<4>(num_bits)?;
         if has_mult {
-            bits.write_sbits_fixed8(num_bits, color_transform.r_multiply)?;
-            bits.write_sbits_fixed8(num_bits, color_transform.g_multiply)?;
-            bits.write_sbits_fixed8(num_bits, color_transform.b_multiply)?;
-            bits.write_sbits_fixed8(num_bits, color_transform.a_multiply)?;
+            for &n in multiply {
+                bits.write_sbits_fixed8(num_bits, n)?;
+            }
         }
         if has_add {
-            bits.write_sbits(num_bits, color_transform.r_add.into())?;
-            bits.write_sbits(num_bits, color_transform.g_add.into())?;
-            bits.write_sbits(num_bits, color_transform.b_add.into())?;
-            bits.write_sbits(num_bits, color_transform.a_add.into())?;
+            for &n in add {
+                bits.write_sbits(num_bits, n.into())?;
+            }
         }
         Ok(())
     }
 
-    fn write_matrix(&mut self, m: &Matrix) -> Result<()> {
+    pub(crate) fn write_matrix(&mut self, m: &Matrix) -> Result<()> {
         let mut bits = self.bits();
         // Scale
         let has_scale = m.a != Fixed16::ONE || m.d != Fixed16::ONE;
@@ -453,7 +397,7 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
-    fn write_language(&mut self, language: Language) -> Result<()> {
+    pub(crate) fn write_language(&mut self, language: Language) -> Result<()> {
         self.write_u8(language as u8)?;
         Ok(())
     }
@@ -466,7 +410,7 @@ impl<W: Write> Writer<W> {
 
             Tag::Protect(password) => {
                 if let Some(password_md5) = password {
-                    self.write_tag_header(TagCode::Protect, password_md5.len() as u32 + 3)?;
+                    self.write_tag_header(TagCode::Protect, password_md5.len() + 3)?;
                     self.write_u16(0)?; // Two null bytes? Not specified in SWF19.
                     self.write_string(password_md5)?;
                 } else {
@@ -492,28 +436,35 @@ impl<W: Write> Writer<W> {
             Tag::DefineBinaryData(ref binary_data) => self.write_define_binary_data(binary_data)?,
 
             Tag::DefineBits { id, jpeg_data } => {
-                self.write_tag_header(TagCode::DefineBits, jpeg_data.len() as u32 + 2)?;
+                self.write_tag_header(TagCode::DefineBits, jpeg_data.len() + 2)?;
                 self.write_u16(id)?;
                 self.output.write_all(jpeg_data)?;
             }
 
             Tag::DefineBitsJpeg2 { id, jpeg_data } => {
-                self.write_tag_header(TagCode::DefineBitsJpeg2, jpeg_data.len() as u32 + 2)?;
+                self.write_tag_header(TagCode::DefineBitsJpeg2, jpeg_data.len() + 2)?;
                 self.write_u16(id)?;
                 self.output.write_all(jpeg_data)?;
             }
 
             Tag::DefineBitsJpeg3(ref jpeg) => {
+                // DefineBitsJPEG4 is DefineBitsJPEG3 with a deblocking parameter
+                // between the offset of the alpha data and the image data.
+                let (tag_code, header_len) = if jpeg.version >= 4 {
+                    (TagCode::DefineBitsJpeg4, 8)
+                } else {
+                    (TagCode::DefineBitsJpeg3, 6)
+                };
                 self.write_tag_header(
-                    TagCode::DefineBitsJpeg3,
-                    (jpeg.data.len() + jpeg.alpha_data.len() + 6) as u32,
+                    tag_code,
+                    jpeg.data.len() + jpeg.alpha_data.len() + header_len,
                 )?;
                 self.write_u16(jpeg.id)?;
+                self.write_u32(jpeg.data.len() as u32)?;
                 if jpeg.version >= 4 {
                     self.write_fixed8(jpeg.deblocking)?;
                 }
                 // TODO(Herschel): Verify deblocking parameter is zero in version 3.
-                self.write_u32(jpeg.data.len() as u32)?;
                 self.output.write_all(jpeg.data)?;
                 self.output.write_all(jpeg.alpha_data)?;
             }
@@ -529,7 +480,7 @@ impl<W: Write> Writer<W> {
                 } else {
                     TagCode::DefineBitsLossless2
                 };
-                self.write_tag_header(tag_code, length as u32)?;
+                self.write_tag_header(tag_code, length)?;
                 self.write_character_id(tag.id)?;
                 let format_id = match tag.format {
                     BitmapFormat::ColorMap8 { .. } => 3,
@@ -542,7 +493,7 @@ impl<W: Write> Writer<W> {
                 if let BitmapFormat::ColorMap8 { num_colors } = tag.format {
                     self.write_u8(num_colors)?;
                 }
-                self.output.write_all(&tag.data)?;
+                self.output.write_all(tag.data)?;
             }
 
             Tag::DefineButton(ref button) => self.write_define_button(button)?,
@@ -555,10 +506,10 @@ impl<W: Write> Writer<W> {
                     let mut writer = Writer::new(&mut buf, self.version);
                     writer.write_character_id(button_color.id)?;
                     for color_transform in &button_color.color_transforms {
-                        writer.write_color_transform_no_alpha(color_transform)?;
+                        writer.write_color_transform(color_transform, false)?;
                     }
                 }
-                self.write_tag_header(TagCode::DefineButtonCxform, buf.len() as u32)?;
+                self.write_tag_header(TagCode::DefineButtonCxform, buf.len())?;
                 self.output.write_all(&buf)?;
             }
 
@@ -567,85 +518,27 @@ impl<W: Write> Writer<W> {
                 {
                     let mut writer = Writer::new(&mut buf, self.version);
                     writer.write_u16(button_sounds.id)?;
-                    if let Some(ref sound) = button_sounds.over_to_up_sound {
-                        writer.write_u16(sound.0)?;
-                        writer.write_sound_info(&sound.1)?;
-                    } else {
-                        writer.write_u16(0)?
-                    };
-                    if let Some(ref sound) = button_sounds.up_to_over_sound {
-                        writer.write_u16(sound.0)?;
-                        writer.write_sound_info(&sound.1)?;
-                    } else {
-                        writer.write_u16(0)?
-                    };
-                    if let Some(ref sound) = button_sounds.over_to_down_sound {
-                        writer.write_u16(sound.0)?;
-                        writer.write_sound_info(&sound.1)?;
-                    } else {
-                        writer.write_u16(0)?
-                    };
-                    if let Some(ref sound) = button_sounds.down_to_over_sound {
-                        writer.write_u16(sound.0)?;
-                        writer.write_sound_info(&sound.1)?;
-                    } else {
-                        writer.write_u16(0)?
-                    };
+                    writer.write_button_sound(button_sounds.over_to_up_sound.as_ref())?;
+                    writer.write_button_sound(button_sounds.up_to_over_sound.as_ref())?;
+                    writer.write_button_sound(button_sounds.over_to_down_sound.as_ref())?;
+                    writer.write_button_sound(button_sounds.down_to_over_sound.as_ref())?;
                 }
-                self.write_tag_header(TagCode::DefineButtonSound, buf.len() as u32)?;
+                self.write_tag_header(TagCode::DefineButtonSound, buf.len())?;
                 self.output.write_all(&buf)?;
             }
 
             Tag::DefineEditText(ref edit_text) => self.write_define_edit_text(edit_text)?,
 
-            Tag::DefineFont(ref font) => {
-                let num_glyphs = font.glyphs.len();
-                let mut offsets = Vec::with_capacity(num_glyphs);
-                let mut buf = vec![];
-                {
-                    let mut writer = Writer::new(&mut buf, self.version);
-                    for glyph in &font.glyphs {
-                        let offset = num_glyphs * 2 + writer.output.len();
-                        offsets.push(offset as u16);
-
-                        // Bit length for fill and line indices.
-                        // TODO: This theoretically could be >1?
-                        let mut shape_context = ShapeContext {
-                            swf_version: self.version,
-                            shape_version: 1,
-                            num_fill_bits: 1,
-                            num_line_bits: 0,
-                        };
-                        writer.write_u8(0b0001_0000)?;
-                        let mut bits = writer.bits();
-
-                        for shape_record in glyph {
-                            Self::write_shape_record(shape_record, &mut bits, &mut shape_context)?;
-                        }
-                        // End shape record.
-                        bits.write_ubits_ct::<6>(0)?;
-                    }
-                }
-
-                let tag_len = (2 + 2 * font.glyphs.len() + buf.len()) as u32;
-                self.write_tag_header(TagCode::DefineFont, tag_len)?;
-                self.write_u16(font.id)?;
-                for offset in offsets {
-                    self.write_u16(offset)?;
-                }
-                self.output.write_all(&buf)?;
-            }
-
+            Tag::DefineFont(ref font) => self.write_define_font_1(font)?,
             Tag::DefineFont2(ref font) => self.write_define_font_2(font)?,
             Tag::DefineFont4(ref font) => self.write_define_font_4(font)?,
 
-            #[expect(clippy::unusual_byte_groupings)]
             Tag::DefineFontAlignZones {
                 id,
                 thickness,
                 ref zones,
             } => {
-                self.write_tag_header(TagCode::DefineFontAlignZones, 3 + 10 * zones.len() as u32)?;
+                self.write_tag_header(TagCode::DefineFontAlignZones, 3 + 10 * zones.len())?;
                 self.write_character_id(id)?;
                 self.write_u8((thickness as u8) << 6)?;
                 for zone in zones {
@@ -654,7 +547,7 @@ impl<W: Write> Writer<W> {
                     self.write_i16(zone.width)?;
                     self.write_i16(zone.bottom)?;
                     self.write_i16(zone.height)?;
-                    self.write_u8(0b000000_11)?; // Always 2 dimensions.
+                    self.write_u8(((zone.has_y as u8) << 1) | zone.has_x as u8)?;
                 }
             }
 
@@ -666,7 +559,7 @@ impl<W: Write> Writer<W> {
                 copyright_info,
             } => {
                 let len = name.len() + copyright_info.len() + 4;
-                self.write_tag_header(TagCode::DefineFontName, len as u32)?;
+                self.write_tag_header(TagCode::DefineFontName, len)?;
                 self.write_character_id(id)?;
                 self.write_string(name)?;
                 self.write_string(copyright_info)?;
@@ -686,7 +579,7 @@ impl<W: Write> Writer<W> {
                     writer.write_u16(id)?;
                     writer.write_rectangle(splitter_rect)?;
                 }
-                self.write_tag_header(TagCode::DefineScalingGrid, buf.len() as u32)?;
+                self.write_tag_header(TagCode::DefineScalingGrid, buf.len())?;
                 self.output.write_all(&buf)?;
             }
 
@@ -697,59 +590,52 @@ impl<W: Write> Writer<W> {
             Tag::DefineText2(ref text) => self.write_define_text(text, 2)?,
             Tag::DefineVideoStream(ref video) => self.write_define_video_stream(video)?,
             Tag::DoAbc(data) => {
-                self.write_tag_header(TagCode::DoAbc, data.len() as u32)?;
+                self.write_tag_header(TagCode::DoAbc, data.len())?;
                 self.output.write_all(data)?;
             }
             Tag::DoAbc2(ref do_abc) => {
                 let len = do_abc.data.len() + do_abc.name.len() + 5;
-                self.write_tag_header(TagCode::DoAbc2, len as u32)?;
+                self.write_tag_header(TagCode::DoAbc2, len)?;
                 self.write_u32(do_abc.flags.bits())?;
                 self.write_string(do_abc.name)?;
                 self.output.write_all(do_abc.data)?;
             }
             Tag::DoAction(action_data) => {
-                self.write_tag_header(TagCode::DoAction, action_data.len() as u32)?;
+                self.write_tag_header(TagCode::DoAction, action_data.len())?;
                 self.output.write_all(action_data)?;
             }
             Tag::DoInitAction { id, action_data } => {
-                self.write_tag_header(TagCode::DoInitAction, action_data.len() as u32 + 2)?;
+                self.write_tag_header(TagCode::DoInitAction, action_data.len() + 2)?;
                 self.write_u16(id)?;
                 self.output.write_all(action_data)?;
             }
 
             Tag::EnableDebugger(password_md5) => {
-                let len = password_md5.len() as u32 + 1;
-                if self.version >= 6 {
-                    // SWF v6+ uses EnableDebugger2 tag.
-                    self.write_tag_header(TagCode::EnableDebugger2, len + 2)?;
-                    self.write_u16(0)?; // Reserved
-                } else {
-                    self.write_tag_header(TagCode::EnableDebugger, len)?;
-                }
-
+                let len = password_md5.len() + 1;
+                self.write_tag_header(TagCode::EnableDebugger, len)?;
+                self.write_string(password_md5)?;
+            }
+            Tag::EnableDebugger2(password_md5) => {
+                let len = password_md5.len() + 1;
+                self.write_tag_header(TagCode::EnableDebugger2, len + 2)?;
+                self.write_u16(0)?; // Reserved
                 self.write_string(password_md5)?;
             }
 
             Tag::EnableTelemetry { password_hash } => {
-                if !password_hash.is_empty() {
-                    self.write_tag_header(TagCode::EnableTelemetry, 34)?;
-                    self.write_u16(0)?;
-                    self.output.write_all(&password_hash[0..32])?;
-                } else {
-                    self.write_tag_header(TagCode::EnableTelemetry, 2)?;
-                    self.write_u16(0)?;
-                }
+                self.write_tag_header(TagCode::EnableTelemetry, password_hash.len() + 2)?;
+                self.write_u16(0)?;
+                self.output.write_all(password_hash)?;
             }
 
             Tag::End => self.write_tag_header(TagCode::End, 0)?,
 
-            Tag::ImportAssets { url, ref imports } => {
-                let len = imports.iter().map(|e| e.name.len() as u32 + 3).sum::<u32>()
-                    + url.len() as u32
-                    + 1
-                    + 2;
-                // SWF v8 and later use ImportAssets2 tag.
-                if self.version >= 8 {
+            Tag::ImportAssets { url, ref imports } | Tag::ImportAssets2 { url, ref imports } => {
+                let num_imports = u16::try_from(imports.len())
+                    .map_err(|_| Error::invalid_data("More than 65535 imported assets"))?;
+                let len =
+                    imports.iter().map(|e| e.name.len() + 3).sum::<usize>() + url.len() + 1 + 2;
+                if matches!(tag, Tag::ImportAssets2 { .. }) {
                     self.write_tag_header(TagCode::ImportAssets2, len + 2)?;
                     self.write_string(url)?;
                     self.write_u8(1)?;
@@ -758,7 +644,7 @@ impl<W: Write> Writer<W> {
                     self.write_tag_header(TagCode::ImportAssets, len)?;
                     self.write_string(url)?;
                 }
-                self.write_u16(imports.len() as u16)?;
+                self.write_u16(num_imports)?;
                 for &ExportedAsset { id, name } in imports {
                     self.write_u16(id)?;
                     self.write_string(name)?;
@@ -766,12 +652,12 @@ impl<W: Write> Writer<W> {
             }
 
             Tag::JpegTables(data) => {
-                self.write_tag_header(TagCode::JpegTables, data.len() as u32)?;
+                self.write_tag_header(TagCode::JpegTables, data.len())?;
                 self.output.write_all(data)?;
             }
 
             Tag::Metadata(metadata) => {
-                self.write_tag_header(TagCode::Metadata, metadata.len() as u32 + 1)?;
+                self.write_tag_header(TagCode::Metadata, metadata.len() + 1)?;
                 self.write_string(metadata)?;
             }
 
@@ -815,7 +701,7 @@ impl<W: Write> Writer<W> {
             }
 
             Tag::SoundStreamBlock(data) => {
-                self.write_tag_header(TagCode::SoundStreamBlock, data.len() as u32)?;
+                self.write_tag_header(TagCode::SoundStreamBlock, data.len())?;
                 self.output.write_all(data)?;
             }
 
@@ -838,7 +724,7 @@ impl<W: Write> Writer<W> {
                     }
                     + if sound_info.num_loops > 1 { 2 } else { 0 }
                     + if let Some(ref e) = sound_info.envelope {
-                        e.len() as u32 * 8 + 1
+                        e.len() * 8 + 1
                     } else {
                         0
                     };
@@ -851,7 +737,7 @@ impl<W: Write> Writer<W> {
                 class_name,
                 ref sound_info,
             } => {
-                let length = class_name.len() as u32
+                let length = class_name.len()
                     + 2
                     + if sound_info.in_sample.is_some() { 4 } else { 0 }
                     + if sound_info.out_sample.is_some() {
@@ -861,7 +747,7 @@ impl<W: Write> Writer<W> {
                     }
                     + if sound_info.num_loops > 1 { 2 } else { 0 }
                     + if let Some(ref e) = sound_info.envelope {
-                        e.len() as u32 * 8 + 1
+                        e.len() * 8 + 1
                     } else {
                         0
                     };
@@ -871,13 +757,15 @@ impl<W: Write> Writer<W> {
             }
 
             Tag::SymbolClass(ref symbols) => {
+                let num_symbols = u16::try_from(symbols.len())
+                    .map_err(|_| Error::invalid_data("More than 65535 symbol classes"))?;
                 let len = symbols
                     .iter()
-                    .map(|e| e.class_name.len() as u32 + 3)
-                    .sum::<u32>()
+                    .map(|e| e.class_name.len() + 3)
+                    .sum::<usize>()
                     + 2;
                 self.write_tag_header(TagCode::SymbolClass, len)?;
-                self.write_u16(symbols.len() as u16)?;
+                self.write_u16(num_symbols)?;
                 for &SymbolClassLink { id, class_name } in symbols {
                     self.write_u16(id)?;
                     self.write_string(class_name)?;
@@ -885,7 +773,7 @@ impl<W: Write> Writer<W> {
             }
 
             Tag::VideoFrame(ref frame) => {
-                self.write_tag_header(TagCode::VideoFrame, 4 + frame.data.len() as u32)?;
+                self.write_tag_header(TagCode::VideoFrame, 4 + frame.data.len())?;
                 self.write_character_id(frame.stream_id)?;
                 self.write_u16(frame.frame_num)?;
                 self.output.write_all(frame.data)?;
@@ -897,9 +785,7 @@ impl<W: Write> Writer<W> {
             }
 
             Tag::FrameLabel(FrameLabel { label, is_anchor }) => {
-                // TODO: Assert proper version
-                let is_anchor = is_anchor && self.version >= 6;
-                let length = label.len() as u32 + if is_anchor { 2 } else { 1 };
+                let length = label.len() + if is_anchor { 2 } else { 1 };
                 self.write_tag_header(TagCode::FrameLabel, length)?;
                 self.write_string(label)?;
                 if is_anchor {
@@ -914,7 +800,7 @@ impl<W: Write> Writer<W> {
             Tag::DebugId(ref debug_id) => self.write_debug_id(debug_id)?,
             Tag::NameCharacter(ref name_character) => self.write_name_character(name_character)?,
             Tag::Unknown { tag_code, data } => {
-                self.write_tag_code_and_length(tag_code, data.len() as u32)?;
+                self.write_tag_code_and_length(tag_code, data.len())?;
                 self.output.write_all(data)?;
             }
         }
@@ -933,7 +819,7 @@ impl<W: Write> Writer<W> {
             // TODO: Assert we have some action.
             writer.output.write_all(button.actions[0].action_data)?;
         }
-        self.write_tag_header(TagCode::DefineButton, buf.len() as u32)?;
+        self.write_tag_header(TagCode::DefineButton, buf.len())?;
         self.output.write_all(&buf)?;
         Ok(())
     }
@@ -959,7 +845,9 @@ impl<W: Write> Writer<W> {
             if button.actions.is_empty() {
                 writer.write_u16(0)?;
             } else {
-                writer.write_u16(record_data.len() as u16 + 2)?;
+                let action_offset = u16::try_from(record_data.len() + 2)
+                    .map_err(|_| Error::invalid_data("Button records are too long"))?;
+                writer.write_u16(action_offset)?;
             }
 
             writer.output.write_all(&record_data)?;
@@ -967,7 +855,8 @@ impl<W: Write> Writer<W> {
             let mut iter = button.actions.iter().peekable();
             while let Some(action) = iter.next() {
                 if iter.peek().is_some() {
-                    let length = action.action_data.len() as u16 + 4;
+                    let length = u16::try_from(action.action_data.len() + 4)
+                        .map_err(|_| Error::invalid_data("Button action is too long"))?;
                     writer.write_u16(length)?;
                 } else {
                     writer.write_u16(0)?;
@@ -977,268 +866,8 @@ impl<W: Write> Writer<W> {
                 writer.output.write_all(action.action_data)?;
             }
         }
-        self.write_tag_header(TagCode::DefineButton2, buf.len() as u32)?;
+        self.write_tag_header(TagCode::DefineButton2, buf.len())?;
         self.output.write_all(&buf)?;
-        Ok(())
-    }
-
-    fn write_define_morph_shape(&mut self, data: &DefineMorphShape) -> Result<()> {
-        if data.start.fill_styles.len() != data.end.fill_styles.len()
-            || data.start.line_styles.len() != data.end.line_styles.len()
-        {
-            return Err(Error::invalid_data(
-                "Start and end state of a morph shape must have the same number of styles.",
-            ));
-        }
-
-        let num_fill_styles = data.start.fill_styles.len();
-        let num_line_styles = data.start.line_styles.len();
-        let num_fill_bits = count_ubits(num_fill_styles as u32) as u8;
-        let num_line_bits = count_ubits(num_line_styles as u32) as u8;
-
-        // Need to write styles first, to calculate offset to EndEdges.
-        let mut start_buf = Vec::new();
-        {
-            let mut writer = Writer::new(&mut start_buf, self.version);
-
-            // Styles
-            // TODO(Herschel): Make fn write_style_len. Check version.
-            if num_fill_styles >= 0xff {
-                writer.write_u8(0xff)?;
-                writer.write_u16(num_fill_styles as u16)?;
-            } else {
-                writer.write_u8(num_fill_styles as u8)?;
-            }
-            for (start, end) in data
-                .start
-                .fill_styles
-                .iter()
-                .zip(data.end.fill_styles.iter())
-            {
-                writer.write_morph_fill_style(start, end)?;
-            }
-
-            if num_line_styles >= 0xff {
-                writer.write_u8(0xff)?;
-                writer.write_u16(num_line_styles as u16)?;
-            } else {
-                writer.write_u8(num_line_styles as u8)?;
-            }
-            for (start, end) in data
-                .start
-                .line_styles
-                .iter()
-                .zip(data.end.line_styles.iter())
-            {
-                writer.write_morph_line_style(start, end, data.version)?;
-            }
-
-            // TODO(Herschel): Make fn write_shape.
-            writer.write_u8((num_fill_bits << 4) | (num_line_bits & 0b1111))?;
-
-            let mut shape_context = ShapeContext {
-                swf_version: self.version,
-                shape_version: 1,
-                num_fill_bits,
-                num_line_bits,
-            };
-            let mut bits = writer.bits();
-            for shape_record in &data.start.shape {
-                Self::write_shape_record(shape_record, &mut bits, &mut shape_context)?;
-            }
-            // End shape record.
-            bits.write_ubits_ct::<6>(0)?;
-        }
-
-        let mut buf = Vec::new();
-        {
-            let mut writer = Writer::new(&mut buf, self.version);
-            writer.write_character_id(data.id)?;
-            writer.write_rectangle(&data.start.shape_bounds)?;
-            writer.write_rectangle(&data.end.shape_bounds)?;
-            if data.version >= 2 {
-                writer.write_rectangle(&data.start.edge_bounds)?;
-                writer.write_rectangle(&data.end.edge_bounds)?;
-                writer.write_u8(data.flags.bits())?;
-            }
-
-            // Offset to EndEdges.
-            writer.write_u32(start_buf.len() as u32)?;
-
-            writer.output.write_all(&start_buf)?;
-
-            // EndEdges.
-            writer.write_u8(0)?; // NumFillBits and NumLineBits are written as 0 for the end shape.
-            let mut shape_context = ShapeContext {
-                swf_version: self.version,
-                shape_version: 1,
-                num_fill_bits,
-                num_line_bits,
-            };
-            let mut bits = writer.bits();
-            for shape_record in &data.end.shape {
-                Self::write_shape_record(shape_record, &mut bits, &mut shape_context)?;
-            }
-            // End shape record.
-            bits.write_ubits_ct::<6>(0)?;
-        }
-
-        let tag_code = if data.version == 1 {
-            TagCode::DefineMorphShape
-        } else {
-            TagCode::DefineMorphShape2
-        };
-        self.write_tag_header(tag_code, buf.len() as u32)?;
-        self.output.write_all(&buf)?;
-        Ok(())
-    }
-
-    fn write_morph_fill_style(&mut self, start: &FillStyle, end: &FillStyle) -> Result<()> {
-        match (start, end) {
-            (FillStyle::Color(start_color), FillStyle::Color(end_color)) => {
-                self.write_u8(0x00)?; // Solid color.
-                self.write_rgba(*start_color)?;
-                self.write_rgba(*end_color)?;
-            }
-
-            (
-                FillStyle::LinearGradient(start_gradient),
-                FillStyle::LinearGradient(end_gradient),
-            ) => {
-                self.write_u8(0x10)?; // Linear gradient.
-                self.write_morph_gradient(start_gradient, end_gradient)?;
-            }
-
-            (
-                FillStyle::RadialGradient(start_gradient),
-                FillStyle::RadialGradient(end_gradient),
-            ) => {
-                self.write_u8(0x12)?; // Linear gradient.
-                self.write_morph_gradient(start_gradient, end_gradient)?;
-            }
-
-            (
-                FillStyle::FocalGradient {
-                    gradient: start_gradient,
-                    focal_point: start_focal_point,
-                },
-                FillStyle::FocalGradient {
-                    gradient: end_gradient,
-                    focal_point: end_focal_point,
-                },
-            ) => {
-                self.write_u8(0x13)?; // Focal gradient.
-                self.write_morph_gradient(start_gradient, end_gradient)?;
-                self.write_fixed8(*start_focal_point)?;
-                self.write_fixed8(*end_focal_point)?;
-            }
-
-            (
-                &FillStyle::Bitmap {
-                    id,
-                    matrix: ref start_matrix,
-                    is_smoothed,
-                    is_repeating,
-                },
-                &FillStyle::Bitmap {
-                    id: end_id,
-                    matrix: ref end_matrix,
-                    is_smoothed: end_is_smoothed,
-                    is_repeating: end_is_repeating,
-                },
-            ) if id == end_id && is_smoothed == end_is_smoothed
-                || is_repeating == end_is_repeating =>
-            {
-                let fill_style_type = match (is_smoothed, is_repeating) {
-                    (true, true) => 0x40,
-                    (true, false) => 0x41,
-                    (false, true) => 0x42,
-                    (false, false) => 0x43,
-                };
-                self.write_u8(fill_style_type)?;
-                self.write_u16(id)?;
-                self.write_matrix(start_matrix)?;
-                self.write_matrix(end_matrix)?;
-            }
-
-            _ => {
-                return Err(Error::invalid_data(
-                    "Morph start and end fill styles must be the same variant.",
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn write_morph_gradient(&mut self, start: &Gradient, end: &Gradient) -> Result<()> {
-        self.write_matrix(&start.matrix)?;
-        self.write_matrix(&end.matrix)?;
-        if start.records.len() != end.records.len() {
-            return Err(Error::invalid_data(
-                "Morph start and end gradient must have the same amount of records.",
-            ));
-        }
-        self.write_gradient_flags(start)?;
-        for (start_record, end_record) in start.records.iter().zip(end.records.iter()) {
-            self.write_u8(start_record.ratio)?;
-            self.write_rgba(start_record.color)?;
-            self.write_u8(end_record.ratio)?;
-            self.write_rgba(end_record.color)?;
-        }
-        Ok(())
-    }
-
-    fn write_morph_line_style(
-        &mut self,
-        start: &LineStyle,
-        end: &LineStyle,
-        shape_version: u8,
-    ) -> Result<()> {
-        if shape_version < 2 {
-            // TODO(Herschel): Handle overflow.
-            self.write_u16(start.width.get() as u16)?;
-            self.write_u16(end.width.get() as u16)?;
-            match (&start.fill_style, &end.fill_style) {
-                (FillStyle::Color(start), FillStyle::Color(end)) => {
-                    self.write_rgba(*start)?;
-                    self.write_rgba(*end)?;
-                }
-                _ => {
-                    return Err(Error::invalid_data(
-                        "Complex line styles can only be used in DefineMorphShape2 tags",
-                    ));
-                }
-            }
-        } else {
-            if start.flags != end.flags {
-                return Err(Error::invalid_data(
-                    "Morph start and end line styles must have the same join parameters.",
-                ));
-            }
-
-            // TODO(Herschel): Handle overflow.
-            self.write_u16(start.width.get() as u16)?;
-            self.write_u16(end.width.get() as u16)?;
-
-            // MorphLineStyle2
-            self.write_u16(start.flags.bits())?;
-            if let LineJoinStyle::Miter(miter_factor) = start.join_style() {
-                self.write_fixed8(miter_factor)?;
-            }
-            if start.flags.contains(LineStyleFlag::HAS_FILL) {
-                self.write_morph_fill_style(&start.fill_style, &end.fill_style)?;
-            } else {
-                match (&start.fill_style, &end.fill_style) {
-                    (FillStyle::Color(start), FillStyle::Color(end)) => {
-                        self.write_rgba(*start)?;
-                        self.write_rgba(*end)?;
-                    }
-                    _ => {
-                        return Err(Error::invalid_data("Unexpected line fill style fill type"));
-                    }
-                }
-            }
-        }
         Ok(())
     }
 
@@ -1260,52 +889,13 @@ impl<W: Write> Writer<W> {
                 writer.write_string(frame_label.label)?;
             }
         }
-        self.write_tag_header(TagCode::DefineSceneAndFrameLabelData, buf.len() as u32)?;
-        self.output.write_all(&buf)?;
-        Ok(())
-    }
-
-    fn write_define_shape(&mut self, shape: &Shape) -> Result<()> {
-        let mut buf = Vec::new();
-        {
-            let mut writer = Writer::new(&mut buf, self.version);
-            writer.write_u16(shape.id)?;
-            writer.write_rectangle(&shape.shape_bounds)?;
-            if shape.version >= 4 {
-                writer.write_rectangle(&shape.edge_bounds)?;
-                writer.write_u8(shape.flags.bits())?;
-            }
-
-            let (num_fill_bits, num_line_bits) =
-                writer.write_shape_styles(&shape.styles, shape.version)?;
-            let mut shape_context = ShapeContext {
-                swf_version: self.version,
-                shape_version: shape.version,
-                num_fill_bits,
-                num_line_bits,
-            };
-            let mut bits = writer.bits();
-            for shape_record in &shape.shape {
-                Self::write_shape_record(shape_record, &mut bits, &mut shape_context)?;
-            }
-            // End shape record.
-            bits.write_ubits_ct::<6>(0)?;
-        }
-
-        let tag_code = match shape.version {
-            1 => TagCode::DefineShape,
-            2 => TagCode::DefineShape2,
-            3 => TagCode::DefineShape3,
-            4 => TagCode::DefineShape4,
-            _ => return Err(Error::invalid_data("Invalid DefineShape version.")),
-        };
-        self.write_tag_header(tag_code, buf.len() as u32)?;
+        self.write_tag_header(TagCode::DefineSceneAndFrameLabelData, buf.len())?;
         self.output.write_all(&buf)?;
         Ok(())
     }
 
     fn write_define_sound(&mut self, sound: &Sound) -> Result<()> {
-        self.write_tag_header(TagCode::DefineSound, 7 + sound.data.len() as u32)?;
+        self.write_tag_header(TagCode::DefineSound, 7 + sound.data.len())?;
         self.write_u16(sound.id)?;
         self.write_sound_format(&sound.format)?;
         self.write_u32(sound.num_samples)?;
@@ -1321,17 +911,17 @@ impl<W: Write> Writer<W> {
             writer.write_u16(sprite.num_frames)?;
             writer.write_tag_list(&sprite.tags)?;
         };
-        self.write_tag_header(TagCode::DefineSprite, buf.len() as u32)?;
+        self.write_tag_header(TagCode::DefineSprite, buf.len())?;
         self.output.write_all(&buf)?;
         Ok(())
     }
 
     fn write_export_assets(&mut self, exports: &[ExportedAsset]) -> Result<()> {
-        let len = exports.iter().map(|e| e.name.len() as u32 + 1).sum::<u32>()
-            + exports.len() as u32 * 2
-            + 2;
+        let num_exports = u16::try_from(exports.len())
+            .map_err(|_| Error::invalid_data("More than 65535 exported assets"))?;
+        let len = exports.iter().map(|e| e.name.len() + 1).sum::<usize>() + exports.len() * 2 + 2;
         self.write_tag_header(TagCode::ExportAssets, len)?;
-        self.write_u16(exports.len() as u16)?;
+        self.write_u16(num_exports)?;
         for &ExportedAsset { id, name } in exports {
             self.write_u16(id)?;
             self.write_string(name)?;
@@ -1355,12 +945,9 @@ impl<W: Write> Writer<W> {
         self.write_u16(record.depth)?;
         self.write_matrix(&record.matrix)?;
         if tag_version >= 2 {
-            self.write_color_transform(&record.color_transform)?;
+            self.write_color_transform(&record.color_transform, true)?;
             if !record.filters.is_empty() {
-                self.write_u8(record.filters.len() as u8)?;
-                for filter in &record.filters {
-                    self.write_filter(filter)?;
-                }
+                self.write_filters(&record.filters)?;
             }
             if record.blend_mode != BlendMode::Normal {
                 self.write_blend_mode(record.blend_mode)?;
@@ -1371,241 +958,6 @@ impl<W: Write> Writer<W> {
 
     fn write_blend_mode(&mut self, blend_mode: BlendMode) -> Result<()> {
         self.write_u8(blend_mode as u8)?;
-        Ok(())
-    }
-
-    fn write_shape_styles(&mut self, styles: &ShapeStyles, shape_version: u8) -> Result<(u8, u8)> {
-        // TODO: Check shape_version.
-        if styles.fill_styles.len() >= 0xff {
-            self.write_u8(0xff)?;
-            self.write_u16(styles.fill_styles.len() as u16)?;
-        } else {
-            self.write_u8(styles.fill_styles.len() as u8)?;
-        }
-        for fill_style in &styles.fill_styles {
-            self.write_fill_style(fill_style, shape_version)?;
-        }
-
-        if styles.line_styles.len() >= 0xff {
-            self.write_u8(0xff)?;
-            self.write_u16(styles.line_styles.len() as u16)?;
-        } else {
-            self.write_u8(styles.line_styles.len() as u8)?;
-        }
-        for line_style in &styles.line_styles {
-            self.write_line_style(line_style, shape_version)?;
-        }
-
-        let num_fill_bits = count_ubits(styles.fill_styles.len() as u32) as u8;
-        let num_line_bits = count_ubits(styles.line_styles.len() as u32) as u8;
-        self.write_u8((num_fill_bits << 4) | (num_line_bits & 0b1111))?;
-
-        Ok((num_fill_bits, num_line_bits))
-    }
-
-    fn write_shape_record<T: Write>(
-        record: &ShapeRecord,
-        bits: &mut BitWriter<T>,
-        context: &mut ShapeContext,
-    ) -> Result<()> {
-        match record {
-            ShapeRecord::StraightEdge { delta } => {
-                bits.write_ubits_ct::<2>(0b11)?; // Straight edge
-                // TODO: Check underflow?
-                let num_bits = count_sbits_twips(delta.dx)
-                    .max(count_sbits_twips(delta.dy))
-                    .max(2);
-                let is_axis_aligned = delta.dx == Twips::ZERO || delta.dy == Twips::ZERO;
-                bits.write_ubits_ct::<4>(num_bits - 2)?;
-                bits.write_bit(!is_axis_aligned)?;
-                let is_vertical = is_axis_aligned && delta.dx == Twips::ZERO;
-                if is_axis_aligned {
-                    bits.write_bit(is_vertical)?;
-                }
-                if !is_axis_aligned || !is_vertical {
-                    bits.write_sbits_twips(num_bits, delta.dx)?;
-                }
-                if !is_axis_aligned || is_vertical {
-                    bits.write_sbits_twips(num_bits, delta.dy)?;
-                }
-            }
-            ShapeRecord::CurvedEdge {
-                control_delta,
-                anchor_delta,
-            } => {
-                bits.write_ubits_ct::<2>(0b10)?; // Curved edge
-                let num_bits = count_sbits_twips(control_delta.dx)
-                    .max(count_sbits_twips(control_delta.dy))
-                    .max(count_sbits_twips(anchor_delta.dx))
-                    .max(count_sbits_twips(anchor_delta.dy))
-                    .max(2);
-                bits.write_ubits_ct::<4>(num_bits - 2)?;
-                bits.write_sbits_twips(num_bits, control_delta.dx)?;
-                bits.write_sbits_twips(num_bits, control_delta.dy)?;
-                bits.write_sbits_twips(num_bits, anchor_delta.dx)?;
-                bits.write_sbits_twips(num_bits, anchor_delta.dy)?;
-            }
-            ShapeRecord::StyleChange(style_change) => {
-                bits.write_bit(false)?; // Style change
-                let num_fill_bits = context.num_fill_bits.into();
-                let num_line_bits = context.num_line_bits.into();
-                let mut flags = ShapeRecordFlag::empty();
-                flags.set(ShapeRecordFlag::MOVE_TO, style_change.move_to.is_some());
-                flags.set(
-                    ShapeRecordFlag::FILL_STYLE_0,
-                    style_change.fill_style_0.is_some(),
-                );
-                flags.set(
-                    ShapeRecordFlag::FILL_STYLE_1,
-                    style_change.fill_style_1.is_some(),
-                );
-                flags.set(
-                    ShapeRecordFlag::LINE_STYLE,
-                    style_change.line_style.is_some(),
-                );
-                flags.set(
-                    ShapeRecordFlag::NEW_STYLES,
-                    style_change.new_styles.is_some(),
-                );
-                bits.write_ubits_ct::<5>(flags.bits().into())?;
-                if let Some(move_to) = &style_change.move_to {
-                    let num_bits = count_sbits_twips(move_to.x).max(count_sbits_twips(move_to.y));
-                    bits.write_ubits_ct::<5>(num_bits)?;
-                    bits.write_sbits_twips(num_bits, move_to.x)?;
-                    bits.write_sbits_twips(num_bits, move_to.y)?;
-                }
-                if let Some(fill_style_index) = style_change.fill_style_0 {
-                    bits.write_ubits(num_fill_bits, fill_style_index)?;
-                }
-                if let Some(fill_style_index) = style_change.fill_style_1 {
-                    bits.write_ubits(num_fill_bits, fill_style_index)?;
-                }
-                if let Some(line_style_index) = style_change.line_style {
-                    bits.write_ubits(num_line_bits, line_style_index)?;
-                }
-                if let Some(ref new_styles) = style_change.new_styles {
-                    if context.shape_version < 2 {
-                        return Err(Error::invalid_data(
-                            "Only DefineShape2 and higher may change styles.",
-                        ));
-                    }
-                    bits.flush()?;
-                    let mut writer = Writer::new(bits.writer(), context.swf_version);
-                    let (num_fill_bits, num_line_bits) =
-                        writer.write_shape_styles(new_styles, context.shape_version)?;
-                    context.num_fill_bits = num_fill_bits;
-                    context.num_line_bits = num_line_bits;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn write_fill_style(&mut self, fill_style: &FillStyle, shape_version: u8) -> Result<()> {
-        match *fill_style {
-            FillStyle::Color(color) => {
-                self.write_u8(0x00)?; // Solid color.
-                if shape_version >= 3 {
-                    self.write_rgba(color)?
-                } else {
-                    self.write_rgb(color)?;
-                }
-            }
-
-            FillStyle::LinearGradient(ref gradient) => {
-                self.write_u8(0x10)?; // Linear gradient.
-                self.write_gradient(gradient, shape_version)?;
-            }
-
-            FillStyle::RadialGradient(ref gradient) => {
-                self.write_u8(0x12)?; // Linear gradient.
-                self.write_gradient(gradient, shape_version)?;
-            }
-
-            FillStyle::FocalGradient {
-                ref gradient,
-                focal_point,
-            } => {
-                self.write_u8(0x13)?; // Focal gradient.
-                self.write_gradient(gradient, shape_version)?;
-                self.write_fixed8(focal_point)?;
-            }
-
-            FillStyle::Bitmap {
-                id,
-                ref matrix,
-                is_smoothed,
-                is_repeating,
-            } => {
-                // Bitmap smoothing only an option in SWF version 8+.
-                // Lower versions use 0x40 and 0x41 type even when unsmoothed.
-                let fill_style_type = match (is_smoothed || self.version < 8, is_repeating) {
-                    (true, true) => 0x40,
-                    (true, false) => 0x41,
-                    (false, true) => 0x42,
-                    (false, false) => 0x43,
-                };
-                self.write_u8(fill_style_type)?;
-                self.write_u16(id)?;
-                self.write_matrix(matrix)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn write_line_style(&mut self, line_style: &LineStyle, shape_version: u8) -> Result<()> {
-        // TODO(Herschel): Handle overflow.
-        self.write_u16(line_style.width.get() as u16)?;
-        if shape_version >= 4 {
-            // LineStyle2
-            self.write_u16(line_style.flags.bits())?;
-            if let LineJoinStyle::Miter(miter_factor) = line_style.join_style() {
-                self.write_fixed8(miter_factor)?;
-            }
-            if line_style.flags.contains(LineStyleFlag::HAS_FILL) {
-                self.write_fill_style(&line_style.fill_style, shape_version)?;
-            } else if let FillStyle::Color(color) = &line_style.fill_style {
-                self.write_rgba(*color)?;
-            } else {
-                return Err(Error::invalid_data("Unexpected line style fill type"));
-            }
-        } else {
-            // LineStyle1
-            let color = if let FillStyle::Color(color) = &line_style.fill_style {
-                *color
-            } else {
-                return Err(Error::invalid_data(
-                    "Complex line styles can only be used in DefineShape4 tags",
-                ));
-            };
-            if shape_version >= 3 {
-                self.write_rgba(color)?
-            } else {
-                self.write_rgb(color)?
-            }
-        }
-        Ok(())
-    }
-
-    fn write_gradient(&mut self, gradient: &Gradient, shape_version: u8) -> Result<()> {
-        self.write_matrix(&gradient.matrix)?;
-        self.write_gradient_flags(gradient)?;
-        for record in &gradient.records {
-            self.write_u8(record.ratio)?;
-            if shape_version >= 3 {
-                self.write_rgba(record.color)?;
-            } else {
-                self.write_rgb(record.color)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn write_gradient_flags(&mut self, gradient: &Gradient) -> Result<()> {
-        let flags = ((gradient.spread as u8) << 6)
-            | ((gradient.interpolation as u8) << 4)
-            | ((gradient.records.len() as u8) & 0b1111);
-        self.write_u8(flags)?;
         Ok(())
     }
 
@@ -1628,10 +980,10 @@ impl<W: Write> Writer<W> {
                 writer.write_matrix(&Matrix::IDENTITY)?;
             }
             if let Some(ref color_transform) = place_object.color_transform {
-                writer.write_color_transform_no_alpha(color_transform)?;
+                writer.write_color_transform(color_transform, false)?;
             }
         }
-        self.write_tag_header(TagCode::PlaceObject, buf.len() as u32)?;
+        self.write_tag_header(TagCode::PlaceObject, buf.len())?;
         self.output.write_all(&buf)?;
         Ok(())
     }
@@ -1704,13 +1056,13 @@ impl<W: Write> Writer<W> {
             match place_object.action {
                 PlaceObjectAction::Place(character_id)
                 | PlaceObjectAction::Replace(character_id) => writer.write_u16(character_id)?,
-                PlaceObjectAction::Modify => (),
+                PlaceObjectAction::Modify | PlaceObjectAction::None => (),
             }
             if let Some(ref matrix) = place_object.matrix {
                 writer.write_matrix(matrix)?;
             };
             if let Some(ref color_transform) = place_object.color_transform {
-                writer.write_color_transform(color_transform)?;
+                writer.write_color_transform(color_transform, true)?;
             };
             if let Some(ratio) = place_object.ratio {
                 writer.write_u16(ratio)?;
@@ -1724,10 +1076,7 @@ impl<W: Write> Writer<W> {
 
             if place_object_version >= 3 {
                 if let Some(filters) = &place_object.filters {
-                    writer.write_u8(filters.len() as u8)?;
-                    for filter in filters {
-                        writer.write_filter(filter)?;
-                    }
+                    writer.write_filters(filters)?;
                 }
 
                 if let Some(blend_mode) = place_object.blend_mode {
@@ -1764,7 +1113,7 @@ impl<W: Write> Writer<W> {
             4 => TagCode::PlaceObject4,
             _ => return Err(Error::invalid_data("Invalid PlaceObject version.")),
         };
-        self.write_tag_header(tag_code, buf.len() as u32)?;
+        self.write_tag_header(tag_code, buf.len())?;
         self.output.write_all(&buf)?;
         Ok(())
     }
@@ -1810,7 +1159,9 @@ impl<W: Write> Writer<W> {
     }
 
     fn write_gradient_filter(&mut self, filter: &GradientFilter) -> Result<()> {
-        self.write_u8(filter.colors.len() as u8)?;
+        let num_colors = u8::try_from(filter.colors.len())
+            .map_err(|_| Error::invalid_data("Gradient filter has more than 255 colors"))?;
+        self.write_u8(num_colors)?;
         for gradient_record in &filter.colors {
             self.write_rgba(gradient_record.color)?;
         }
@@ -1842,6 +1193,16 @@ impl<W: Write> Writer<W> {
     fn write_color_matrix_filter(&mut self, filter: &ColorMatrixFilter) -> Result<()> {
         for m in filter.matrix {
             self.write_f32(m)?;
+        }
+        Ok(())
+    }
+
+    fn write_filters(&mut self, filters: &[Filter]) -> Result<()> {
+        let num_filters = u8::try_from(filters.len())
+            .map_err(|_| Error::invalid_data("Object has more than 255 filters"))?;
+        self.write_u8(num_filters)?;
+        for filter in filters {
+            self.write_filter(filter)?;
         }
         Ok(())
     }
@@ -1910,7 +1271,10 @@ impl<W: Write> Writer<W> {
         if self.version >= 6 {
             self.write_u32(bits)?;
         } else {
-            self.write_u16((bits as u8).into())?;
+            // SWF19 pp. 48-50: For SWFv5, ClipEventFlags only had 2 bytes of flags.
+            let bits = u16::try_from(bits)
+                .map_err(|_| Error::invalid_data("Clip event flags above 16 bits require SWF 6"))?;
+            self.write_u16(bits)?;
         }
         Ok(())
     }
@@ -1956,6 +1320,24 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
+    fn write_button_sound(&mut self, sound: Option<&ButtonSound>) -> Result<()> {
+        match sound {
+            // A sound ID of 0 can't be encoded with sound info, it would be
+            // read back as no sound followed by the info as the next sound ID.
+            Some((0, _)) => {
+                return Err(Error::invalid_data(
+                    "Button sound with ID 0 can't be encoded",
+                ));
+            }
+            Some((id, sound_info)) => {
+                self.write_u16(*id)?;
+                self.write_sound_info(sound_info)?;
+            }
+            None => self.write_u16(0)?,
+        }
+        Ok(())
+    }
+
     fn write_sound_info(&mut self, sound_info: &SoundInfo) -> Result<()> {
         let flags = ((sound_info.event as u8) << 4)
             | if sound_info.in_sample.is_some() {
@@ -1985,7 +1367,9 @@ impl<W: Write> Writer<W> {
             self.write_u16(sound_info.num_loops)?;
         }
         if let Some(ref envelope) = sound_info.envelope {
-            self.write_u8(envelope.len() as u8)?;
+            let num_points = u8::try_from(envelope.len())
+                .map_err(|_| Error::invalid_data("Sound envelope has more than 255 points"))?;
+            self.write_u8(num_points)?;
             for point in envelope {
                 self.write_u32(point.sample)?;
                 self.write_u16((point.left_volume * 32768f32) as u16)?;
@@ -1995,150 +1379,8 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
-    fn write_define_font_2(&mut self, font: &Font) -> Result<()> {
-        let mut buf = Vec::new();
-        {
-            let num_glyphs = font.glyphs.len();
-
-            // We must write the glyph shapes into a temporary buffer
-            // so that we can calculate their offsets.
-            // Note: these offsets are still wrong,
-            // as there's a variable size CodeTableOffset field in between.
-            // We correct for it with a +4/+2 addition later.
-            let mut offsets = Vec::with_capacity(num_glyphs);
-            let mut has_wide_offsets = false;
-            let has_wide_codes = !font.flags.contains(FontFlag::IS_ANSI);
-            let mut shape_buf = Vec::new();
-            {
-                let mut shape_writer = Writer::new(&mut shape_buf, self.version);
-
-                // ShapeTable
-                let mut shape_context = ShapeContext {
-                    swf_version: self.version,
-                    shape_version: 1,
-                    num_fill_bits: 1,
-                    num_line_bits: 0,
-                };
-                for glyph in &font.glyphs {
-                    // Store offset for later.
-                    let offset = shape_writer.output.len();
-                    offsets.push(offset);
-                    if offset > 0xFFFF {
-                        has_wide_offsets = true;
-                    }
-
-                    shape_writer.write_u8(0b0001_0000)?;
-                    let mut bits = shape_writer.bits();
-                    for shape_record in &glyph.shape_records {
-                        Self::write_shape_record(shape_record, &mut bits, &mut shape_context)?;
-                    }
-                    // End shape record.
-                    bits.write_ubits_ct::<6>(0)?;
-                }
-            }
-
-            let mut writer = Writer::new(&mut buf, self.version);
-            writer.write_character_id(font.id)?;
-            writer.write_u8(font.flags.bits())?;
-            writer.write_language(font.language)?;
-            writer.write_u8(font.name.len() as u8)?;
-            writer.output.write_all(font.name.as_bytes())?;
-            writer.write_u16(num_glyphs as u16)?;
-
-            // If there are no glyphs, then the following tables are omitted.
-            if num_glyphs > 0 {
-                // OffsetTable size, plus CodeTableOffset size
-                let init_offset = if has_wide_offsets {
-                    num_glyphs * 4 + 4
-                } else {
-                    num_glyphs * 2 + 2
-                };
-
-                // OffsetTable
-                for offset in offsets {
-                    if has_wide_offsets {
-                        writer.write_u32((offset + init_offset) as u32)?;
-                    } else {
-                        writer.write_u16((offset + init_offset) as u16)?;
-                    }
-                }
-
-                // CodeTableOffset
-                let code_table_offset =
-                    (num_glyphs + 1) * if has_wide_offsets { 4 } else { 2 } + shape_buf.len();
-                if has_wide_offsets {
-                    writer.write_u32(code_table_offset as u32)?;
-                } else {
-                    writer.write_u16(code_table_offset as u16)?;
-                }
-
-                writer.output.write_all(&shape_buf)?;
-
-                // CodeTable
-                for glyph in &font.glyphs {
-                    if has_wide_codes {
-                        writer.write_u16(glyph.code)?;
-                    } else {
-                        writer.write_u8(glyph.code as u8)?;
-                    }
-                }
-            }
-
-            if let Some(ref layout) = font.layout {
-                writer.write_u16(layout.ascent)?;
-                writer.write_u16(layout.descent)?;
-                writer.write_i16(layout.leading)?;
-                for glyph in &font.glyphs {
-                    writer.write_u16(glyph.advance)?;
-                }
-                for glyph in &font.glyphs {
-                    writer.write_rectangle(
-                        glyph
-                            .bounds
-                            .as_ref()
-                            .ok_or_else(|| Error::invalid_data("glyph.bounds cannot be None"))?,
-                    )?;
-                }
-                writer.write_u16(layout.kerning.len() as u16)?;
-                for kerning_record in &layout.kerning {
-                    writer.write_kerning_record(kerning_record, has_wide_codes)?;
-                }
-            }
-        }
-
-        let tag_code = if font.version == 2 {
-            TagCode::DefineFont2
-        } else {
-            TagCode::DefineFont3
-        };
-        self.write_tag_header(tag_code, buf.len() as u32)?;
-        self.output.write_all(&buf)?;
-        Ok(())
-    }
-
-    fn write_define_font_4(&mut self, font: &Font4) -> Result<()> {
-        let mut tag_len = 4 + font.name.len();
-        if let Some(data) = font.data {
-            tag_len += data.len()
-        };
-        self.write_tag_header(TagCode::DefineFont4, tag_len as u32)?;
-        self.write_character_id(font.id)?;
-        self.write_u8(
-            if font.data.is_some() { 0b100 } else { 0 }
-                | if font.is_italic { 0b10 } else { 0 }
-                | if font.is_bold { 0b1 } else { 0 },
-        )?;
-        self.write_string(font.name)?;
-        if let Some(data) = font.data {
-            self.output.write_all(data)?;
-        }
-        Ok(())
-    }
-
     fn write_define_font_info(&mut self, font_info: &FontInfo) -> Result<()> {
-        let use_wide_codes = self.version >= 6
-            || font_info.version >= 2
-            || font_info.flags.contains(FontInfoFlag::HAS_WIDE_CODES);
+        let use_wide_codes = font_info.flags.contains(FontInfoFlag::HAS_WIDE_CODES);
 
         let len = font_info.name.len()
             + if use_wide_codes { 2 } else { 1 } * font_info.code_table.len()
@@ -2150,16 +1392,16 @@ impl<W: Write> Writer<W> {
         } else {
             TagCode::DefineFontInfo2
         };
-        self.write_tag_header(tag_id, len as u32)?;
+        self.write_tag_header(tag_id, len)?;
         self.write_u16(font_info.id)?;
 
         // SWF19 has ANSI and Shift-JIS backwards?
-        self.write_u8(font_info.name.len() as u8)?;
+        let name_len = u8::try_from(font_info.name.len())
+            .map_err(|_| Error::invalid_data("Font info name is longer than 255 bytes"))?;
+        self.write_u8(name_len)?;
         self.output.write_all(font_info.name.as_bytes())?;
 
-        let mut flags = font_info.flags;
-        flags.set(FontInfoFlag::HAS_WIDE_CODES, use_wide_codes);
-        self.write_u8(flags.bits())?;
+        self.write_u8(font_info.flags.bits())?;
 
         // TODO(Herschel): Assert language is unknown for v1.
         if font_info.version >= 2 {
@@ -2169,30 +1411,17 @@ impl<W: Write> Writer<W> {
             if use_wide_codes {
                 self.write_u16(code)?;
             } else {
-                self.write_u8(code as u8)?;
+                let code = u8::try_from(code).map_err(|_| {
+                    Error::invalid_data("Font info codes above 255 require wide codes")
+                })?;
+                self.write_u8(code)?;
             }
         }
         Ok(())
     }
 
-    fn write_kerning_record(
-        &mut self,
-        kerning: &KerningRecord,
-        has_wide_codes: bool,
-    ) -> Result<()> {
-        if has_wide_codes {
-            self.write_u16(kerning.left_code)?;
-            self.write_u16(kerning.right_code)?;
-        } else {
-            self.write_u8(kerning.left_code as u8)?;
-            self.write_u8(kerning.right_code as u8)?;
-        }
-        self.write_i16(kerning.adjustment.get() as i16)?; // TODO(Herschel): Handle overflow
-        Ok(())
-    }
-
     fn write_define_binary_data(&mut self, binary_data: &DefineBinaryData) -> Result<()> {
-        self.write_tag_header(TagCode::DefineBinaryData, binary_data.data.len() as u32 + 6)?;
+        self.write_tag_header(TagCode::DefineBinaryData, binary_data.data.len() + 6)?;
         self.write_u16(binary_data.id)?;
         self.write_u32(0)?; // Reserved
         self.output.write_all(binary_data.data)?;
@@ -2247,7 +1476,9 @@ impl<W: Write> Writer<W> {
                 if let Some(height) = record.height {
                     writer.write_u16(height.get() as u16)?;
                 }
-                writer.write_u8(record.glyphs.len() as u8)?;
+                let num_glyphs = u8::try_from(record.glyphs.len())
+                    .map_err(|_| Error::invalid_data("Text record has more than 255 glyphs"))?;
+                writer.write_u8(num_glyphs)?;
                 let mut bits = writer.bits();
                 for glyph in &record.glyphs {
                     bits.write_ubits(num_glyph_bits, glyph.index)?;
@@ -2257,9 +1488,9 @@ impl<W: Write> Writer<W> {
             writer.write_u8(0)?; // End of text records.
         }
         if version == 1 {
-            self.write_tag_header(TagCode::DefineText, buf.len() as u32)?;
+            self.write_tag_header(TagCode::DefineText, buf.len())?;
         } else {
-            self.write_tag_header(TagCode::DefineText2, buf.len() as u32)?;
+            self.write_tag_header(TagCode::DefineText2, buf.len())?;
         }
         self.output.write_all(&buf)?;
         Ok(())
@@ -2309,7 +1540,7 @@ impl<W: Write> Writer<W> {
             }
         }
 
-        self.write_tag_header(TagCode::DefineEditText, buf.len() as u32)?;
+        self.write_tag_header(TagCode::DefineEditText, buf.len())?;
         self.output.write_all(&buf)?;
         Ok(())
     }
@@ -2337,24 +1568,28 @@ impl<W: Write> Writer<W> {
     }
 
     fn write_debug_id(&mut self, debug_id: &DebugId) -> Result<()> {
-        self.write_tag_header(TagCode::DebugId, debug_id.len() as u32)?;
+        self.write_tag_header(TagCode::DebugId, debug_id.len())?;
         self.output.write_all(debug_id)?;
         Ok(())
     }
 
     fn write_name_character(&mut self, name_character: &NameCharacter) -> Result<()> {
-        self.write_tag_header(TagCode::NameCharacter, 3 + name_character.name.len() as u32)?;
+        self.write_tag_header(TagCode::NameCharacter, 3 + name_character.name.len())?;
         self.write_character_id(name_character.id)?;
         self.write_string(name_character.name)?;
         Ok(())
     }
 
-    fn write_tag_header(&mut self, tag_code: TagCode, length: u32) -> Result<()> {
+    pub(crate) fn write_tag_header(&mut self, tag_code: TagCode, length: usize) -> Result<()> {
         self.write_tag_code_and_length(tag_code as u16, length)
     }
 
-    fn write_tag_code_and_length(&mut self, tag_code: u16, length: u32) -> Result<()> {
-        // TODO: Test for tag code/length overflow.
+    fn write_tag_code_and_length(&mut self, tag_code: u16, length: usize) -> Result<()> {
+        if tag_code > 0b11_1111_1111 {
+            return Err(Error::invalid_data("Tag code doesn't fit in 10 bits"));
+        }
+        let length = u32::try_from(length)
+            .map_err(|_| Error::invalid_data("Tag length doesn't fit in 32 bits"))?;
         let mut tag_code_and_length = tag_code << 6;
         if length < 0b111111 {
             tag_code_and_length |= length as u16;
@@ -2378,11 +1613,11 @@ impl<W: Write> Writer<W> {
     }
 }
 
-fn count_ubits(n: u32) -> u32 {
+pub(crate) fn count_ubits(n: u32) -> u32 {
     32 - n.leading_zeros()
 }
 
-fn count_sbits(n: i32) -> u32 {
+pub(crate) fn count_sbits(n: i32) -> u32 {
     if n == 0 {
         0
     } else if n == -1 {
@@ -2394,16 +1629,16 @@ fn count_sbits(n: i32) -> u32 {
     }
 }
 
-fn count_sbits_twips(n: Twips) -> u32 {
+pub(crate) fn count_sbits_twips(n: Twips) -> u32 {
     count_sbits(n.get())
 }
 
-fn count_fbits(n: Fixed16) -> u32 {
+pub(crate) fn count_fbits(n: Fixed16) -> u32 {
     count_sbits(n.get())
 }
 
 #[cfg(test)]
-#[expect(clippy::unusual_byte_groupings)]
+#[allow(clippy::unusual_byte_groupings)]
 mod tests {
     use super::*;
     use crate::test_data;
@@ -2701,6 +1936,106 @@ mod tests {
     }
 
     #[test]
+    fn write_shape_new_styles() {
+        use crate::read::Reader;
+
+        let style_change = StyleChangeData {
+            move_to: None,
+            fill_style_0: None,
+            fill_style_1: None,
+            line_style: None,
+            new_styles: None,
+        };
+        let records = vec![
+            ShapeRecord::StyleChange(Box::new(StyleChangeData {
+                new_styles: Some(ShapeStyles {
+                    fill_styles: vec![FillStyle::Color(Color::BLACK); 2],
+                    line_styles: vec![LineStyle::new()],
+                }),
+                ..style_change.clone()
+            })),
+            ShapeRecord::StyleChange(Box::new(StyleChangeData {
+                fill_style_0: Some(2),
+                line_style: Some(1),
+                ..style_change.clone()
+            })),
+        ];
+        // New styles of a glyph don't affect the next one.
+        let glyphs = vec![
+            records.clone(),
+            vec![ShapeRecord::StyleChange(Box::new(StyleChangeData {
+                fill_style_0: Some(1),
+                ..style_change
+            }))],
+        ];
+
+        let shape = |version| {
+            Tag::DefineShape(Box::new(Shape {
+                version,
+                id: 1,
+                shape_bounds: Default::default(),
+                edge_bounds: Default::default(),
+                // Not written below DefineShape4, read as this.
+                flags: ShapeFlag::HAS_NON_SCALING_STROKES,
+                styles: ShapeStyles {
+                    fill_styles: vec![],
+                    line_styles: vec![],
+                },
+                shape: records.clone(),
+            }))
+        };
+        let morph_shape = |version| {
+            let shape = |shape| MorphShape {
+                shape_bounds: Default::default(),
+                edge_bounds: Default::default(),
+                fill_styles: vec![],
+                line_styles: vec![],
+                shape,
+            };
+            Tag::DefineMorphShape(Box::new(DefineMorphShape {
+                version,
+                id: 1,
+                // Not written below DefineMorphShape2, read as this.
+                flags: DefineMorphShapeFlag::HAS_NON_SCALING_STROKES,
+                start: shape(records.clone()),
+                end: shape(vec![]),
+            }))
+        };
+        let font = Tag::DefineFont(Font1 {
+            id: 1,
+            glyphs: glyphs.clone(),
+        });
+        let font_2 = Tag::DefineFont2(Box::new(Font2 {
+            glyphs: glyphs
+                .into_iter()
+                .zip(0..)
+                .map(|(shape_records, code)| Glyph {
+                    shape_records,
+                    code,
+                    advance: 0,
+                    bounds: None,
+                })
+                .collect(),
+            ..font_with_glyphs(FontFlag::empty(), 0)
+        }));
+
+        for tag in [
+            shape(1),
+            shape(2),
+            shape(3),
+            shape(4),
+            morph_shape(1),
+            morph_shape(2),
+            font,
+            font_2,
+        ] {
+            let mut buf = Vec::new();
+            super::write_tag(&tag, 10, &mut buf).unwrap();
+            assert_eq!(Reader::new(&buf, 10).read_tag().unwrap(), tag);
+        }
+    }
+
+    #[test]
     fn write_tags() {
         for (swf_version, tag, expected_tag_bytes) in test_data::tag_tests() {
             let mut written_tag_bytes = Vec::new();
@@ -2711,6 +2046,367 @@ mod tests {
                 written_tag_bytes, expected_tag_bytes,
                 "Error reading tag.\nTag:\n{tag:?}\n\nWrote:\n{written_tag_bytes:?}\n\nExpected:\n{expected_tag_bytes:?}",
             );
+        }
+    }
+
+    #[test]
+    fn write_shape_edge_out_of_range() {
+        use crate::read::Reader;
+
+        let write = |record: &ShapeRecord| {
+            let tag = Tag::DefineShape(Box::new(Shape {
+                version: 4,
+                id: 1,
+                shape_bounds: Default::default(),
+                edge_bounds: Default::default(),
+                flags: ShapeFlag::empty(),
+                styles: ShapeStyles {
+                    fill_styles: vec![],
+                    line_styles: vec![],
+                },
+                shape: vec![record.clone()],
+            }));
+            let mut buf = Vec::new();
+            super::write_tag(&tag, 10, &mut buf)?;
+            assert_eq!(Reader::new(&buf, 10).read_tag().unwrap(), tag);
+            Ok(())
+        };
+
+        // Puts the value in each of the deltas.
+        let edges = |value| {
+            let value = Twips::new(value);
+            let one = Twips::new(1);
+            let straight = |dx, dy| ShapeRecord::StraightEdge {
+                delta: PointDelta::new(dx, dy),
+            };
+            let curved = |cx, cy, ax, ay| ShapeRecord::CurvedEdge {
+                control_delta: PointDelta::new(cx, cy),
+                anchor_delta: PointDelta::new(ax, ay),
+            };
+            [
+                straight(value, Twips::ZERO),
+                straight(Twips::ZERO, value),
+                straight(value, one),
+                straight(one, value),
+                curved(value, one, one, one),
+                curved(one, value, one, one),
+                curved(one, one, value, one),
+                curved(one, one, one, value),
+            ]
+        };
+
+        for value in [65535, -65536] {
+            for edge in edges(value) {
+                write(&edge).unwrap();
+            }
+        }
+
+        for value in [65536, -65537, i32::MAX, i32::MIN] {
+            for edge in edges(value) {
+                assert!(
+                    matches!(write(&edge), Err(Error::InvalidData(_))),
+                    "{edge:?}"
+                );
+            }
+        }
+    }
+
+    /// Style counts of 0xff are followed by an extended count in all shape versions.
+    #[test]
+    fn shape_extended_style_counts() {
+        for version in 1..=4 {
+            let tag = Tag::DefineShape(Box::new(Shape {
+                version,
+                id: 1,
+                shape_bounds: Default::default(),
+                edge_bounds: Default::default(),
+                // Not written below DefineShape4, read as this.
+                flags: ShapeFlag::HAS_NON_SCALING_STROKES,
+                styles: ShapeStyles {
+                    fill_styles: vec![FillStyle::Color(Color::BLACK); 300],
+                    line_styles: vec![LineStyle::new(); 300],
+                },
+                shape: vec![],
+            }));
+            let mut buf = Vec::new();
+            Writer::new(&mut buf, 10).write_tag(&tag).unwrap();
+            let read_tag = crate::read::Reader::new(&buf, 10).read_tag().unwrap();
+            assert_eq!(read_tag, tag, "DefineShape version {version}");
+        }
+    }
+
+    #[test]
+    fn write_gradient_too_many_records() {
+        use crate::read::Reader;
+
+        let fill_styles = |num_records| {
+            vec![FillStyle::LinearGradient(Gradient {
+                matrix: Matrix::IDENTITY,
+                spread: GradientSpread::Reflect,
+                interpolation: GradientInterpolation::LinearRgb,
+                records: vec![
+                    GradientRecord {
+                        ratio: 100,
+                        color: Color::BLACK,
+                    };
+                    num_records
+                ],
+            })]
+        };
+        let shape = |num_records| {
+            Tag::DefineShape(Box::new(Shape {
+                version: 4,
+                id: 1,
+                shape_bounds: Default::default(),
+                edge_bounds: Default::default(),
+                flags: ShapeFlag::empty(),
+                styles: ShapeStyles {
+                    fill_styles: fill_styles(num_records),
+                    line_styles: vec![],
+                },
+                shape: vec![],
+            }))
+        };
+        let morph_shape = |num_records| {
+            let shape = MorphShape {
+                shape_bounds: Default::default(),
+                edge_bounds: Default::default(),
+                fill_styles: fill_styles(num_records),
+                line_styles: vec![],
+                shape: vec![],
+            };
+            Tag::DefineMorphShape(Box::new(DefineMorphShape {
+                version: 2,
+                id: 1,
+                flags: DefineMorphShapeFlag::empty(),
+                start: shape.clone(),
+                end: shape,
+            }))
+        };
+
+        for tag in [shape(15), morph_shape(15)] {
+            let mut buf = Vec::new();
+            super::write_tag(&tag, 10, &mut buf).unwrap();
+            assert_eq!(Reader::new(&buf, 10).read_tag().unwrap(), tag);
+        }
+
+        for tag in [shape(16), morph_shape(16)] {
+            let result = super::write_tag(&tag, 10, Vec::new());
+            assert!(matches!(result, Err(Error::InvalidData(_))));
+        }
+    }
+
+    #[test]
+    fn write_button_sound_zero_id() {
+        let tag = Tag::DefineButtonSound(Box::new(ButtonSounds {
+            id: 3,
+            over_to_up_sound: Some((
+                0,
+                SoundInfo {
+                    event: SoundEvent::Event,
+                    in_sample: None,
+                    out_sample: None,
+                    num_loops: 1,
+                    envelope: None,
+                },
+            )),
+            up_to_over_sound: None,
+            over_to_down_sound: None,
+            down_to_over_sound: None,
+        }));
+        let mut buf = Vec::new();
+        Writer::new(&mut buf, 2).write_tag(&tag).unwrap_err();
+    }
+
+    #[test]
+    fn write_line_width_out_of_range() {
+        use crate::read::Reader;
+
+        let line_styles = |width| vec![LineStyle::new().with_width(Twips::new(width))];
+        let shape = |version, width| {
+            Tag::DefineShape(Box::new(Shape {
+                version,
+                id: 1,
+                shape_bounds: Default::default(),
+                edge_bounds: Default::default(),
+                // Not written below DefineShape4, read as this.
+                flags: ShapeFlag::HAS_NON_SCALING_STROKES,
+                styles: ShapeStyles {
+                    fill_styles: vec![],
+                    line_styles: line_styles(width),
+                },
+                shape: vec![],
+            }))
+        };
+        let morph_shape = |version, start_width, end_width| {
+            let shape = |width| MorphShape {
+                shape_bounds: Default::default(),
+                edge_bounds: Default::default(),
+                fill_styles: vec![],
+                line_styles: line_styles(width),
+                shape: vec![],
+            };
+            Tag::DefineMorphShape(Box::new(DefineMorphShape {
+                version,
+                id: 1,
+                // Not written below DefineMorphShape2, read as this.
+                flags: DefineMorphShapeFlag::HAS_NON_SCALING_STROKES,
+                start: shape(start_width),
+                end: shape(end_width),
+            }))
+        };
+        // Puts the width in each of the line styles.
+        let tags = |width| {
+            [
+                shape(1, width),
+                shape(4, width),
+                morph_shape(1, width, 1),
+                morph_shape(1, 1, width),
+                morph_shape(2, width, 1),
+                morph_shape(2, 1, width),
+            ]
+        };
+
+        for width in [0, 0xFFFF] {
+            for tag in tags(width) {
+                let mut buf = Vec::new();
+                super::write_tag(&tag, 10, &mut buf).unwrap();
+                assert_eq!(Reader::new(&buf, 10).read_tag().unwrap(), tag);
+            }
+        }
+
+        for width in [-1, 0x10000] {
+            for tag in tags(width) {
+                let result = super::write_tag(&tag, 10, Vec::new());
+                assert!(matches!(result, Err(Error::InvalidData(_))), "{tag:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn write_tag_without_end() {
+        let mut buf = Vec::new();
+        super::write_tag(&Tag::ShowFrame, 1, &mut buf).unwrap();
+        assert_eq!(buf, [0b01_000000, 0b00000000]);
+
+        let mut buf = Vec::new();
+        super::write_tag(&Tag::End, 1, &mut buf).unwrap();
+        assert_eq!(buf, [0, 0]);
+    }
+
+    #[test]
+    fn write_tag_code_out_of_range() {
+        use crate::read::Reader;
+
+        let tag = |tag_code| Tag::Unknown {
+            tag_code,
+            data: &[1, 2, 3],
+        };
+
+        let mut buf = Vec::new();
+        super::write_tag(&tag(1023), 1, &mut buf).unwrap();
+        assert_eq!(Reader::new(&buf, 1).read_tag().unwrap(), tag(1023));
+
+        let result = super::write_tag(&tag(1024), 1, Vec::new());
+        assert!(matches!(result, Err(Error::InvalidData(_))));
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn write_tag_length_out_of_range() {
+        use crate::read::Reader;
+
+        let mut buf = Vec::new();
+        Writer::new(&mut buf, 1)
+            .write_tag_header(TagCode::DoAction, 0xFFFF_FFFF)
+            .unwrap();
+        let (tag_code, length) = Reader::new(&buf, 1).read_tag_code_and_length().unwrap();
+        assert_eq!(tag_code, TagCode::DoAction as u16);
+        assert_eq!(length, 0xFFFF_FFFF);
+
+        let result = Writer::new(Vec::new(), 1).write_tag_header(TagCode::DoAction, 0x1_0000_0000);
+        assert!(matches!(result, Err(Error::InvalidData(_))));
+    }
+
+    #[test]
+    fn write_tag_long_header() {
+        let mut buf = Vec::new();
+        let tag = Tag::Unknown {
+            tag_code: 512,
+            data: &[0; 100],
+        };
+        super::write_tag(&tag, 1, &mut buf).unwrap();
+        let mut expected = vec![0b00_111111, 0b10000000, 100, 0, 0, 0];
+        expected.extend_from_slice(&[0; 100]);
+        assert_eq!(buf, expected);
+    }
+
+    #[test]
+    fn write_tag_multiple() {
+        let mut buf = Vec::new();
+        super::write_tag(&Tag::ShowFrame, 1, &mut buf).unwrap();
+        super::write_tag(
+            &Tag::Unknown {
+                tag_code: 512,
+                data: &[0; 100],
+            },
+            1,
+            &mut buf,
+        )
+        .unwrap();
+        super::write_tag(&Tag::End, 1, &mut buf).unwrap();
+
+        let mut expected = vec![0b01_000000, 0b00000000];
+        expected.extend_from_slice(&[0b00_111111, 0b10000000, 100, 0, 0, 0]);
+        expected.extend_from_slice(&[0; 100]);
+        expected.extend_from_slice(&[0, 0]);
+        assert_eq!(buf, expected);
+    }
+
+    #[test]
+    fn write_too_many_assets() {
+        use crate::read::Reader;
+
+        let assets = |num_assets| {
+            vec![
+                ExportedAsset {
+                    id: 1,
+                    name: "a".into(),
+                };
+                num_assets
+            ]
+        };
+        let tags = |num_assets| {
+            [
+                Tag::ExportAssets(assets(num_assets)),
+                Tag::ImportAssets {
+                    url: "a.swf".into(),
+                    imports: assets(num_assets),
+                },
+                Tag::ImportAssets2 {
+                    url: "a.swf".into(),
+                    imports: assets(num_assets),
+                },
+                Tag::SymbolClass(vec![
+                    SymbolClassLink {
+                        id: 1,
+                        class_name: "a".into(),
+                    };
+                    num_assets
+                ]),
+            ]
+        };
+
+        for tag in tags(0xFFFF) {
+            let mut buf = Vec::new();
+            super::write_tag(&tag, 10, &mut buf).unwrap();
+            // Don't use `assert_eq`, as its message would be huge.
+            assert!(Reader::new(&buf, 10).read_tag().unwrap() == tag);
+        }
+
+        for tag in tags(0x10000) {
+            let result = super::write_tag(&tag, 10, Vec::new());
+            assert!(matches!(result, Err(Error::InvalidData(_))));
         }
     }
 
@@ -2757,7 +2453,7 @@ mod tests {
     fn write_font_3() {
         use crate::read::Reader;
 
-        let font = Font {
+        let font = Font2 {
             version: 3,
             id: 1,
             name: SwfStr::from_bytes(b"font"),
@@ -2798,6 +2494,59 @@ mod tests {
     }
 
     #[test]
+    fn write_clip_event_flags_out_of_range() {
+        use crate::read::Reader;
+
+        let place_object = |all_event_flags, events| {
+            Tag::PlaceObject(Box::new(PlaceObject {
+                version: 2,
+                action: PlaceObjectAction::Place(1),
+                depth: 1,
+                matrix: None,
+                color_transform: None,
+                ratio: None,
+                name: None,
+                clip_depth: None,
+                class_name: None,
+                filters: None,
+                background_color: None,
+                blend_mode: None,
+                clip_actions: Some(ClipActions {
+                    all_event_flags,
+                    records: vec![ClipAction {
+                        events,
+                        key_code: None,
+                        action_data: &[0],
+                    }],
+                }),
+                has_image: false,
+                is_bitmap_cached: None,
+                is_visible: None,
+                amf_data: None,
+            }))
+        };
+        let assert_reads_back = |version, tag| {
+            let mut buf = Vec::new();
+            super::write_tag(&tag, version, &mut buf).unwrap();
+            assert_eq!(Reader::new(&buf, version).read_tag().unwrap(), tag);
+        };
+        let assert_invalid = |version, tag| {
+            let result = super::write_tag(&tag, version, Vec::new());
+            assert!(matches!(result, Err(Error::InvalidData(_))));
+        };
+
+        // The last flag that fits in 16 bits, and the first one that doesn't.
+        let fits = ClipEventFlag::DRAG_OVER;
+        let too_large = ClipEventFlag::DRAG_OUT;
+
+        assert_reads_back(5, place_object(fits, fits));
+        assert_invalid(5, place_object(too_large, fits));
+        assert_invalid(5, place_object(fits, too_large));
+
+        assert_reads_back(6, place_object(too_large, too_large));
+    }
+
+    #[test]
     fn write_define_button_2() {
         use crate::read::Reader;
 
@@ -2827,6 +2576,77 @@ mod tests {
         let tag = reader.read_tag().unwrap();
 
         assert_eq!(tag, Tag::DefineButton2(Box::new(button)));
+    }
+
+    fn button_with_actions<'a>(num_records: usize, actions: &[&'a [u8]]) -> Button<'a> {
+        Button {
+            id: 3,
+            is_track_as_menu: false,
+            records: vec![
+                ButtonRecord {
+                    states: ButtonState::UP,
+                    id: 2,
+                    depth: 1,
+                    matrix: Matrix::IDENTITY,
+                    color_transform: ColorTransform::IDENTITY,
+                    filters: vec![],
+                    blend_mode: BlendMode::Normal,
+                };
+                num_records
+            ],
+            actions: actions
+                .iter()
+                .map(|action_data| ButtonAction {
+                    conditions: ButtonActionCondition::OVER_DOWN_TO_OVER_UP,
+                    action_data,
+                })
+                .collect(),
+        }
+    }
+
+    /// Writes a button, and checks that reading it back gives the same one.
+    fn assert_button_2_reads_back(button: Button) {
+        use crate::read::Reader;
+
+        let mut buf = Vec::new();
+        let mut writer = Writer::new(&mut buf, 15);
+        writer.write_define_button_2(&button).unwrap();
+
+        let mut reader = Reader::new(&buf, 15);
+        let tag = reader.read_tag().unwrap();
+        assert_eq!(tag, Tag::DefineButton2(Box::new(button)));
+    }
+
+    fn assert_button_2_is_invalid(button: Button) {
+        let mut writer = Writer::new(Vec::new(), 15);
+        let result = writer.write_define_button_2(&button);
+        assert!(matches!(result, Err(Error::InvalidData(_))));
+    }
+
+    #[test]
+    fn write_define_button_2_action_too_long() {
+        // The length of an action includes its 4-byte header.
+        let longest = vec![0; 0xFFFF - 4];
+        let too_long = vec![0; 0xFFFF - 3];
+
+        assert_button_2_reads_back(button_with_actions(1, &[&longest, &[0]]));
+        assert_button_2_is_invalid(button_with_actions(1, &[&too_long, &[0]]));
+
+        // The length of the last action isn't written.
+        assert_button_2_reads_back(button_with_actions(1, &[&[0], &too_long]));
+    }
+
+    #[test]
+    fn write_define_button_2_records_too_long() {
+        // Each record takes up 7 bytes. The offset of the actions
+        // also counts the end of the records and itself.
+        let max_records = (0xFFFF - 3) / 7;
+
+        assert_button_2_reads_back(button_with_actions(max_records, &[&[0]]));
+        assert_button_2_is_invalid(button_with_actions(max_records + 1, &[&[0]]));
+
+        // There's no offset without actions.
+        assert_button_2_reads_back(button_with_actions(max_records + 1, &[]));
     }
 
     #[test]
@@ -2868,6 +2688,56 @@ mod tests {
     }
 
     #[test]
+    fn write_sound_envelope_too_many_points() {
+        use crate::read::Reader;
+
+        let sound_info = |num_points| SoundInfo {
+            event: SoundEvent::Event,
+            in_sample: None,
+            out_sample: None,
+            num_loops: 1,
+            envelope: Some(vec![
+                SoundEnvelopePoint {
+                    sample: 100,
+                    left_volume: 1.0,
+                    right_volume: 0.5,
+                };
+                num_points
+            ]),
+        };
+        let tags = |num_points| {
+            [
+                Tag::StartSound(StartSound {
+                    id: 1,
+                    sound_info: Box::new(sound_info(num_points)),
+                }),
+                Tag::StartSound2 {
+                    class_name: "Sound".into(),
+                    sound_info: Box::new(sound_info(num_points)),
+                },
+                Tag::DefineButtonSound(Box::new(ButtonSounds {
+                    id: 1,
+                    over_to_up_sound: Some((2, sound_info(num_points))),
+                    up_to_over_sound: None,
+                    over_to_down_sound: None,
+                    down_to_over_sound: None,
+                })),
+            ]
+        };
+
+        for tag in tags(255) {
+            let mut buf = Vec::new();
+            super::write_tag(&tag, 10, &mut buf).unwrap();
+            assert_eq!(Reader::new(&buf, 10).read_tag().unwrap(), tag);
+        }
+
+        for tag in tags(256) {
+            let result = super::write_tag(&tag, 10, Vec::new());
+            assert!(matches!(result, Err(Error::InvalidData(_))));
+        }
+    }
+
+    #[test]
     fn write_bevel_filter() {
         use crate::read::Reader;
 
@@ -2902,6 +2772,101 @@ mod tests {
         let reread = reader.read_filter().unwrap();
 
         assert_eq!(reread, filter);
+    }
+
+    #[test]
+    fn write_too_many_filters() {
+        use crate::read::Reader;
+
+        let filters = |num_filters| vec![Filter::ColorMatrixFilter(Box::default()); num_filters];
+        let button = |num_filters| {
+            Tag::DefineButton2(Box::new(Button {
+                id: 1,
+                is_track_as_menu: false,
+                records: vec![ButtonRecord {
+                    states: ButtonState::UP,
+                    id: 2,
+                    depth: 1,
+                    matrix: Matrix::IDENTITY,
+                    color_transform: ColorTransform::IDENTITY,
+                    filters: filters(num_filters),
+                    blend_mode: BlendMode::Normal,
+                }],
+                actions: vec![],
+            }))
+        };
+        let place_object = |num_filters| {
+            Tag::PlaceObject(Box::new(PlaceObject {
+                version: 3,
+                action: PlaceObjectAction::Place(1),
+                depth: 1,
+                matrix: None,
+                color_transform: None,
+                ratio: None,
+                name: None,
+                clip_depth: None,
+                class_name: None,
+                filters: Some(filters(num_filters)),
+                background_color: None,
+                blend_mode: None,
+                clip_actions: None,
+                has_image: false,
+                is_bitmap_cached: None,
+                is_visible: None,
+                amf_data: None,
+            }))
+        };
+
+        for tag in [button(255), place_object(255)] {
+            let mut buf = Vec::new();
+            super::write_tag(&tag, 10, &mut buf).unwrap();
+            assert_eq!(Reader::new(&buf, 10).read_tag().unwrap(), tag);
+        }
+
+        for tag in [button(256), place_object(256)] {
+            let result = super::write_tag(&tag, 10, Vec::new());
+            assert!(matches!(result, Err(Error::InvalidData(_))));
+        }
+    }
+
+    #[test]
+    fn write_gradient_filter_too_many_colors() {
+        use crate::read::Reader;
+
+        let filter = |num_colors| {
+            Box::new(GradientFilter {
+                colors: vec![
+                    GradientRecord {
+                        ratio: 100,
+                        color: Color::BLACK,
+                    };
+                    num_colors
+                ],
+                blur_x: Fixed16::from_f32(3.1),
+                blur_y: Fixed16::from_f32(5.5),
+                angle: Fixed16::from_f32(180.0),
+                distance: Fixed16::from_f32(10.8),
+                strength: Fixed8::from_f32(3.1),
+                flags: GradientFilterFlags::COMPOSITE_SOURCE,
+            })
+        };
+
+        for filter in [
+            Filter::GradientGlowFilter(filter(255)),
+            Filter::GradientBevelFilter(filter(255)),
+        ] {
+            let mut buf = Vec::new();
+            Writer::new(&mut buf, 15).write_filter(&filter).unwrap();
+            assert_eq!(Reader::new(&buf, 15).read_filter().unwrap(), filter);
+        }
+
+        for filter in [
+            Filter::GradientGlowFilter(filter(256)),
+            Filter::GradientBevelFilter(filter(256)),
+        ] {
+            let result = Writer::new(Vec::new(), 15).write_filter(&filter);
+            assert!(matches!(result, Err(Error::InvalidData(_))));
+        }
     }
 
     #[test]
@@ -3019,6 +2984,249 @@ mod tests {
     }
 
     #[test]
+    fn write_define_text_too_many_glyphs() {
+        use crate::read::Reader;
+
+        let text = |num_glyphs| {
+            Box::new(Text {
+                id: 1,
+                bounds: Rectangle::default(),
+                matrix: Matrix::IDENTITY,
+                records: vec![TextRecord {
+                    font_id: None,
+                    color: None,
+                    x_offset: None,
+                    y_offset: None,
+                    height: None,
+                    glyphs: vec![
+                        GlyphEntry {
+                            index: 1,
+                            advance: 20,
+                        };
+                        num_glyphs
+                    ],
+                }],
+            })
+        };
+
+        for tag in [Tag::DefineText(text(255)), Tag::DefineText2(text(255))] {
+            let mut buf = Vec::new();
+            super::write_tag(&tag, 10, &mut buf).unwrap();
+            assert_eq!(Reader::new(&buf, 10).read_tag().unwrap(), tag);
+        }
+
+        for tag in [Tag::DefineText(text(256)), Tag::DefineText2(text(256))] {
+            let result = super::write_tag(&tag, 10, Vec::new());
+            assert!(matches!(result, Err(Error::InvalidData(_))));
+        }
+    }
+
+    fn font_with_glyphs(flags: FontFlag, num_glyphs: u16) -> Font2<'static> {
+        let has_layout = flags.contains(FontFlag::HAS_LAYOUT);
+        Font2 {
+            version: 3,
+            id: 1,
+            name: SwfStr::from_bytes(b"Font"),
+            language: Language::Unknown,
+            layout: has_layout.then(|| FontLayout {
+                ascent: 100,
+                descent: 20,
+                leading: 5,
+                kerning: vec![KerningRecord {
+                    left_code: 0,
+                    right_code: 1,
+                    adjustment: Twips::new(7),
+                }],
+            }),
+            glyphs: (0..num_glyphs)
+                .map(|code| Glyph {
+                    shape_records: vec![],
+                    code,
+                    advance: if has_layout { 30 } else { 0 },
+                    bounds: has_layout.then(Rectangle::default),
+                })
+                .collect(),
+            flags,
+        }
+    }
+
+    /// Writes a font, and checks what reading it back gives.
+    fn assert_font_reads_back(font: &Font2, expected: &Font2) {
+        use crate::read::Reader;
+
+        let mut buf = Vec::new();
+        let mut writer = Writer::new(&mut buf, 10);
+        writer.write_define_font_2(font).unwrap();
+
+        let mut reader = Reader::new(&buf, 10);
+        let reread = reader.read_tag().unwrap();
+        assert_eq!(reread, Tag::DefineFont2(Box::new(expected.clone())));
+    }
+
+    fn assert_font_is_invalid(font: &Font2) {
+        let mut writer = Writer::new(Vec::new(), 10);
+        let result = writer.write_define_font_2(font);
+        assert!(matches!(result, Err(Error::InvalidData(_))));
+    }
+
+    #[test]
+    fn write_define_font_2_name_too_long() {
+        let mut font = font_with_glyphs(FontFlag::HAS_LAYOUT, 2);
+
+        font.name = SwfStr::from_bytes(&[b'A'; 255]);
+        assert_font_reads_back(&font, &font);
+
+        font.name = SwfStr::from_bytes(&[b'A'; 256]);
+        assert_font_is_invalid(&font);
+    }
+
+    #[test]
+    fn write_define_font_2_wide_offsets_flag() {
+        // The font asks for wide offsets, even though narrow ones would fit.
+        let font = font_with_glyphs(
+            FontFlag::HAS_WIDE_CODES | FontFlag::HAS_WIDE_OFFSETS | FontFlag::HAS_LAYOUT,
+            2,
+        );
+        assert_font_reads_back(&font, &font);
+    }
+
+    #[test]
+    fn write_define_font_2_narrow_codes() {
+        // Neither wide codes nor ANSI.
+        let font = font_with_glyphs(FontFlag::HAS_LAYOUT, 2);
+        assert_font_reads_back(&font, &font);
+    }
+
+    #[test]
+    fn write_define_font_2_code_out_of_range() {
+        // Codes of the glyphs are consecutive and start from 0.
+        let font = font_with_glyphs(FontFlag::empty(), 256);
+        assert_font_reads_back(&font, &font);
+
+        let font = font_with_glyphs(FontFlag::empty(), 257);
+        assert_font_is_invalid(&font);
+
+        let font = font_with_glyphs(FontFlag::HAS_WIDE_CODES, 257);
+        assert_font_reads_back(&font, &font);
+    }
+
+    #[test]
+    fn write_define_font_2_kerning_code_out_of_range() {
+        let font = |flags, left_code, right_code| {
+            let mut font = font_with_glyphs(FontFlag::HAS_LAYOUT | flags, 2);
+            font.layout.as_mut().unwrap().kerning = vec![KerningRecord {
+                left_code,
+                right_code,
+                adjustment: Twips::new(7),
+            }];
+            font
+        };
+
+        let narrow = font(FontFlag::empty(), 255, 255);
+        assert_font_reads_back(&narrow, &narrow);
+
+        assert_font_is_invalid(&font(FontFlag::empty(), 256, 255));
+        assert_font_is_invalid(&font(FontFlag::empty(), 255, 256));
+
+        let wide = font(FontFlag::HAS_WIDE_CODES, 256, 256);
+        assert_font_reads_back(&wide, &wide);
+    }
+
+    #[test]
+    fn write_define_font_2_large_offset_table() {
+        // The glyph shapes alone fit in 16 bits,
+        // but their offsets from the start of the OffsetTable do not.
+        let font = font_with_glyphs(FontFlag::HAS_WIDE_CODES, 20000);
+        let mut expected = font.clone();
+        expected.flags |= FontFlag::HAS_WIDE_OFFSETS;
+        assert_font_reads_back(&font, &expected);
+    }
+
+    #[test]
+    fn write_define_font_align_zones_masks() {
+        use crate::read::Reader;
+
+        let zone = |has_x, has_y| FontAlignZone {
+            left: 1,
+            width: 2,
+            bottom: 3,
+            height: 4,
+            has_x,
+            has_y,
+        };
+        let tag = Tag::DefineFontAlignZones {
+            id: 1,
+            thickness: FontThickness::Thin,
+            zones: vec![
+                zone(false, false),
+                zone(true, false),
+                zone(false, true),
+                zone(true, true),
+            ],
+        };
+
+        let mut buf = Vec::new();
+        super::write_tag(&tag, 10, &mut buf).unwrap();
+        // After the tag header, the ID and the thickness, each zone ends with its mask.
+        let masks: Vec<u8> = buf[5..].chunks(10).map(|zone| zone[9]).collect();
+        assert_eq!(masks, [0b00, 0b01, 0b10, 0b11]);
+
+        let mut reader = Reader::new(&buf, 10);
+        assert_eq!(reader.read_tag().unwrap(), tag);
+    }
+
+    #[test]
+    fn write_define_font_2_no_glyphs_with_layout() {
+        let font = font_with_glyphs(FontFlag::HAS_WIDE_CODES | FontFlag::HAS_LAYOUT, 0);
+        assert_font_reads_back(&font, &font);
+
+        let font = font_with_glyphs(
+            FontFlag::HAS_WIDE_CODES | FontFlag::HAS_WIDE_OFFSETS | FontFlag::HAS_LAYOUT,
+            0,
+        );
+        assert_font_reads_back(&font, &font);
+    }
+
+    #[test]
+    fn write_define_bits_jpeg_4() {
+        use crate::read::Reader;
+
+        let tag = Tag::DefineBitsJpeg3(DefineBitsJpeg3 {
+            id: 1,
+            version: 4,
+            deblocking: Fixed8::from_f32(0.5),
+            data: b"abc",
+            alpha_data: b"xy",
+        });
+
+        let mut buf = Vec::new();
+        super::write_tag(&tag, 10, &mut buf).unwrap();
+        assert_eq!(
+            buf,
+            [
+                0b10_001101,
+                0b00010110, // DefineBitsJPEG4, 13 bytes
+                1,
+                0, // ID
+                3,
+                0,
+                0,
+                0, // Offset of the alpha data
+                0x80,
+                0, // Deblocking
+                b'a',
+                b'b',
+                b'c', // Image data
+                b'x',
+                b'y', // Alpha data
+            ]
+        );
+
+        let mut reader = Reader::new(&buf, 10);
+        assert_eq!(reader.read_tag().unwrap(), tag);
+    }
+
+    #[test]
     fn write_define_font_info() {
         use crate::read::Reader;
 
@@ -3043,5 +3251,47 @@ mod tests {
         let reread = reader.read_tag().unwrap();
 
         assert_eq!(reread, Tag::DefineFontInfo(Box::new(font_info)));
+    }
+
+    #[test]
+    fn write_define_font_info_name_too_long() {
+        let write = |name: &[u8]| {
+            let font_info = FontInfo {
+                id: 1,
+                version: 1,
+                name: SwfStr::from_bytes(name),
+                flags: FontInfoFlag::empty(),
+                language: Language::Unknown,
+                code_table: vec![],
+            };
+            Writer::new(Vec::new(), 6).write_define_font_info(&font_info)
+        };
+
+        write(&[b'A'; 255]).unwrap();
+        assert!(matches!(write(&[b'A'; 256]), Err(Error::InvalidData(_))));
+    }
+
+    #[test]
+    fn write_define_font_info_code_out_of_range() {
+        for version in 1..=2 {
+            let mut font_info = FontInfo {
+                id: 1,
+                version,
+                name: SwfStr::from_bytes(b"A"),
+                flags: FontInfoFlag::empty(),
+                language: Language::Unknown,
+                code_table: vec![255],
+            };
+            let write =
+                |font_info: &FontInfo| Writer::new(Vec::new(), 6).write_define_font_info(font_info);
+
+            write(&font_info).unwrap();
+
+            font_info.code_table = vec![256];
+            assert!(matches!(write(&font_info), Err(Error::InvalidData(_))));
+
+            font_info.flags = FontInfoFlag::HAS_WIDE_CODES;
+            write(&font_info).unwrap();
+        }
     }
 }

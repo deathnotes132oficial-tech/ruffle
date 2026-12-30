@@ -1,14 +1,16 @@
 use core::slice;
 use std::ffi::{c_int, c_uchar};
 use std::fmt::Display;
-use std::fs::File;
 use std::io::copy;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Arc;
+use std::rc::Rc;
 
 use crate::decoder::VideoDecoder;
-use crate::decoder::openh264_sys::{self, ISVCDecoder, OpenH264, videoFormatI420};
+use crate::decoder::openh264_sys::{
+    self, ISVCDecoder, OpenH264, SBufferInfo, SDecodingParam, SVideoProperty, VIDEO_BITSTREAM_AVC,
+    videoFormatI420,
+};
 
 use ruffle_render::bitmap::BitmapFormat;
 use ruffle_video::error::Error;
@@ -39,11 +41,11 @@ pub enum OpenH264Error {
 
 /// OpenH264 codec representation.
 pub struct OpenH264Codec {
-    openh264: Arc<OpenH264>,
+    openh264: Rc<OpenH264>,
 }
 
 impl OpenH264Codec {
-    const VERSION: OpenH264Version = OpenH264Version(2, 4, 1);
+    const VERSION: OpenH264Version = OpenH264Version(2, 7, 0);
 
     /// Returns the OpenH264 library data for the current platform.
     fn get_data() -> Result<OpenH264Data, Box<dyn std::error::Error>> {
@@ -51,44 +53,48 @@ impl OpenH264Codec {
         const ARCH: &str = std::env::consts::ARCH;
 
         let local_filenames = match OS {
-            "linux" => ["libopenh264.so.7", "libopenh264.so.2.4.1", "libopenh264.so"].as_slice(),
+            "linux" => ["libopenh264.so.8", "libopenh264.so.2.7.0", "libopenh264.so"].as_slice(),
             // TODO: investigate other OSes
             _ => [].as_slice(),
         };
 
-        // Source: https://github.com/cisco/openh264/releases/tag/v2.4.1
+        // Source: https://github.com/cisco/openh264/releases/tag/v2.7.0
         let (download_filename, download_sha256) = match (OS, ARCH) {
             ("linux", "x86") => (
-                "libopenh264-2.4.1-linux32.7.so",
-                "b7cf0e407f99056d90cbf62787a34820a7595b2129b165319d50766e00a66704",
+                "libopenh264-2.7.0-linux32.8.so",
+                "7d095448e75ea49799e48cc11f079091f4c61b127dd71ece27b3496359102ecf",
             ),
             ("linux", "x86_64") => (
-                "libopenh264-2.4.1-linux64.7.so",
-                "1392d21466bc638e68151b716d5b2086d54cd812afd43253f1adb5b6e0185f51",
+                "libopenh264-2.7.0-linux64.8.so",
+                "1522f873a482923c5ec018a4415e1866898197528828c50f90fd300c94620df3",
             ),
             ("linux", "arm") => (
-                "libopenh264-2.4.1-linux-arm.7.so",
-                "fd1dfb27d30bb72e903c9d2b4c650104a4369d2e7ffe8a4a533e8db2e7e9b19e",
+                "libopenh264-2.7.0-linux-arm.8.so",
+                "c9702982cad7ae0da05ca1e62834666f56b0290484af463f0887c8c48043e82b",
             ),
             ("linux", "aarch64") => (
-                "libopenh264-2.4.1-linux-arm64.7.so",
-                "e8ea7e42855ceb4a90e7bd0b3abeba0c58b5f97166e8b0a30eefd58e099557a4",
+                "libopenh264-2.7.0-linux-arm64.8.so",
+                "9ac664b0154fd0868491c2a904397b8a05779874c0603b8b1f16ad15de1ffd82",
             ),
             ("macos", "x86_64") => (
-                "libopenh264-2.4.1-mac-x64.dylib",
-                "cc0ba518a63791c37571f3c851f0aa03a4fbda5410acc214ecd4f24f8d1c478e",
+                "libopenh264-2.7.0-mac-x64.dylib",
+                "31d38bcbe9348e9b44ca38dd08fa1e2af79ffce6521276449ef05e3cd39136f4",
             ),
             ("macos", "aarch64") => (
-                "libopenh264-2.4.1-mac-arm64.dylib",
-                "213ff93831cfa3dd6d7ad0c3a3403a6ceedf4ac1341e1278b5b869d42fefb496",
+                "libopenh264-2.7.0-mac-arm64.dylib",
+                "2e1ae3cd10c08328ca03a1f304fd2a1a2a7e5658c6d5a8582101a963f7995ef0",
             ),
             ("windows", "x86") => (
-                "openh264-2.4.1-win32.dll",
-                "83270149640469c994a62cc32a6d8c0413cd7b802b7f1f2f532159f5bdc1cedd",
+                "openh264-2.7.0-win32.dll",
+                "ee34d9606c5cc96cdea694a6bc95ed1b6230b9854689f56c7fa30d211daf48b0",
             ),
             ("windows", "x86_64") => (
-                "openh264-2.4.1-win64.dll",
-                "081b0c081480d177cbfddfbc90b1613640e702f875897b30d8de195cde73dd34",
+                "openh264-2.7.0-win64.dll",
+                "0ef5e7f3b38753b15c13afa0418d4d7805fa228e6adfd3e425bbf758cff1c288",
+            ),
+            ("windows", "aarch64") => (
+                "openh264-2.7.0-win-arm64.dll",
+                "2f8f11a40d1450fd5c7afc1c5e38b9f6ba6c95c47582845b16c0bfe154ed75a4",
             ),
             (os, arch) => return Err(format!("Unsupported OS/arch: {os}/{arch}").into()),
         };
@@ -106,7 +112,7 @@ impl OpenH264Codec {
         directory: &Path,
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
         // See the license at: https://www.openh264.org/BINARY_LICENSE.txt
-        const URL_BASE: &str = "http://ciscobinary.openh264.org/";
+        const URL_BASE: &str = "https://ciscobinary.openh264.org/";
         const URL_SUFFIX: &str = ".bz2";
 
         let (filename, sha256sum) = (
@@ -126,22 +132,25 @@ impl OpenH264Codec {
 
             let mut tempfile = tempfile::NamedTempFile::with_prefix_in(filename, directory)?;
             copy(&mut bzip2_reader, &mut tempfile)?;
+
+            // Close the file before moving it into place: on Windows, loading a library fails
+            // while it's open for writing, and other processes may load it as soon as it's in place.
+            let temp_path = tempfile.into_temp_path();
+
             // Let's assume that if this fails, it's because another process has already put it there
             // and loaded it, therefore it can't be overwritten (on Windows at least), but in the end,
             // all's fine - the hash will still be checked before attempting to load the library.
-            let _ = tempfile.persist(&filepath);
+            let _ = temp_path.persist(&filepath);
         }
 
-        // Regardless of whether the library was already there, or we just downloaded it, let's check the MD5 hash.
-        let mut sha256 = Sha256::new();
-        copy(&mut File::open(filepath.clone())?, &mut sha256)?;
-        let sha256digest = sha256.finalize();
-        let result: [u8; 32] = sha256digest.into();
+        // Regardless of whether the library was already there, or we just downloaded it, let's check the SHA256 hash.
+        let sha256digest = Sha256::digest(std::fs::read(&filepath)?);
 
-        if result[..] != hex::decode(sha256sum)?[..] {
+        if sha256digest[..] != hex::decode(sha256sum)?[..] {
             let size = filepath.metadata().map(|f| f.len()).unwrap_or_default();
             return Err(format!(
-                "SHA256 checksum mismatch for {filename}; expected {sha256sum}, found {sha256digest:x} (with a size of {size} bytes)",
+                "SHA256 checksum mismatch for {filename}; expected {sha256sum}, found {} (with a size of {size} bytes)",
+                hex::encode(sha256digest),
             )
             .into());
         }
@@ -164,7 +173,7 @@ impl OpenH264Codec {
         }
 
         Ok(Self {
-            openh264: Arc::new(openh264),
+            openh264: Rc::new(openh264),
         })
     }
 
@@ -197,7 +206,7 @@ pub struct H264Decoder {
     /// How many bytes are used to store the length of the NALU (1, 2, 3, or 4).
     length_size: u8,
 
-    openh264: Arc<OpenH264>,
+    openh264: Rc<OpenH264>,
     decoder: *mut ISVCDecoder,
 
     scratch: Vec<u8>,
@@ -210,26 +219,59 @@ struct OpenH264Data {
 }
 
 impl H264Decoder {
-    pub fn new(h264: &OpenH264Codec) -> Self {
-        let openh264 = h264.openh264.clone();
+    pub fn new(h264: &OpenH264Codec) -> Result<Self, Error> {
         let mut decoder: *mut ISVCDecoder = ptr::null_mut();
-        unsafe {
-            openh264.WelsCreateDecoder(&mut decoder);
+        // SAFETY: `WelsCreateDecoder` writes the new decoder through its
+        // `ppDecoder` argument (see the usage example in codec_api.h), and
+        // `&mut decoder` points to a live local `*mut ISVCDecoder`.
+        let ret = unsafe { h264.openh264.WelsCreateDecoder(&mut decoder) };
 
-            let decoder_vtbl = (*decoder).as_ref().unwrap();
-
-            let mut dec_param: openh264_sys::SDecodingParam = std::mem::zeroed();
-            dec_param.sVideoProperty.eVideoBsType = openh264_sys::VIDEO_BITSTREAM_AVC;
-
-            (decoder_vtbl.Initialize.unwrap())(decoder, &dec_param);
-
-            Self {
-                length_size: 0,
-                openh264,
-                decoder,
-                scratch: Vec::new(),
-            }
+        if ret != 0 {
+            return Err(Error::DecoderError(
+                format!("Creating the decoder failed with status code: {ret}").into(),
+            ));
         }
+
+        // SAFETY: `WelsCreateDecoder` returned 0, which codec_api.h documents
+        // as success, so `decoder` points to the created decoder object.
+        let vtbl_ptr = unsafe { *decoder };
+
+        // SAFETY: The decoder object starts with a pointer to its vtable
+        // (`typedef const ISVCDecoderVtbl* ISVCDecoder;` in codec_api.h),
+        // which lives in the OpenH264 library that `h264` keeps loaded.
+        let decoder_vtbl = unsafe { vtbl_ptr.as_ref() }.unwrap();
+
+        let dec_param = SDecodingParam {
+            sVideoProperty: SVideoProperty {
+                eVideoBsType: VIDEO_BITSTREAM_AVC,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let initialize = decoder_vtbl.Initialize.unwrap();
+        // SAFETY: `Initialize` takes the decoder created by
+        // `WelsCreateDecoder` and a pointer to an `SDecodingParam`
+        // (codec_api.h); `dec_param` is fully initialized above.
+        let ret = unsafe { initialize(decoder, &dec_param) };
+
+        if ret != 0 {
+            // SAFETY: `decoder` was created by `WelsCreateDecoder` and isn't
+            // used after this call. No `H264Decoder` owns it yet, so `Drop`
+            // won't destroy it again.
+            unsafe { h264.openh264.WelsDestroyDecoder(decoder) };
+
+            return Err(Error::DecoderError(
+                format!("Initializing the decoder failed with status code: {ret}").into(),
+            ));
+        }
+
+        Ok(Self {
+            length_size: 0,
+            openh264: h264.openh264.clone(),
+            decoder,
+            scratch: Vec::new(),
+        })
     }
 }
 
@@ -293,14 +335,14 @@ impl VideoDecoder for H264Decoder {
 
             //output: [0~2] for Y,U,V buffer
             let mut output = [ptr::null_mut() as *mut c_uchar; 3];
-            let mut dest_buf_info: openh264_sys::SBufferInfo = std::mem::zeroed();
+            let mut dest_buf_info = SBufferInfo::default();
 
             let _ret = decoder_vtbl.DecodeFrameNoDelay.unwrap()(
                 self.decoder,
                 buffer.as_mut_ptr(),
                 buffer.len() as c_int,
                 output.as_mut_ptr(),
-                &mut dest_buf_info as *mut openh264_sys::SBufferInfo,
+                &mut dest_buf_info as *mut SBufferInfo,
             );
         }
         Ok(())
@@ -353,14 +395,14 @@ impl VideoDecoder for H264Decoder {
 
             // output: [0~2] for Y,U,V buffer
             let mut output = [ptr::null_mut() as *mut c_uchar; 3];
-            let mut dest_buf_info: openh264_sys::SBufferInfo = std::mem::zeroed();
+            let mut dest_buf_info = SBufferInfo::default();
 
             let ret = decoder_vtbl.DecodeFrameNoDelay.unwrap()(
                 self.decoder,
                 buffer.as_mut_ptr(),
                 buffer.len() as c_int,
                 output.as_mut_ptr(),
-                &mut dest_buf_info as *mut openh264_sys::SBufferInfo,
+                &mut dest_buf_info as *mut SBufferInfo,
             );
 
             if ret != 0 {

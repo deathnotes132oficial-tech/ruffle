@@ -11,6 +11,7 @@ use gc_arena::{Collect, Gc};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::fmt;
+use std::mem::DropGuard;
 
 /// Represents a bound method.
 #[derive(Clone, Collect)]
@@ -188,7 +189,7 @@ pub struct FunctionArgsIter<'a, 'gc> {
     back: usize,
 }
 
-impl<'a, 'gc> Iterator for FunctionArgsIter<'a, 'gc> {
+impl<'gc> Iterator for FunctionArgsIter<'_, 'gc> {
     type Item = Value<'gc>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -206,7 +207,7 @@ impl<'a, 'gc> Iterator for FunctionArgsIter<'a, 'gc> {
     }
 }
 
-impl<'a, 'gc> DoubleEndedIterator for FunctionArgsIter<'a, 'gc> {
+impl DoubleEndedIterator for FunctionArgsIter<'_, '_> {
     fn next_back(&mut self) -> Option<Self::Item> {
         if self.next >= self.back {
             None
@@ -255,7 +256,11 @@ pub fn exec<'gc>(
             let caller_domain = activation.caller_domain();
             let caller_movie = activation.caller_movie();
             let mut activation = Activation::from_nothing(activation.context);
-            if let Err(e) = activation.init_from_builtin(
+
+            // Clean up the stack frame and scope stack on every exit, including
+            // unwinding after a panic.
+            let mut activation = DropGuard::new(&mut activation, |activation| activation.cleanup());
+            activation.init_from_builtin(
                 method,
                 scope,
                 user_arguments,
@@ -264,12 +269,7 @@ pub fn exec<'gc>(
                 caller_domain,
                 caller_movie,
                 caller_dxns,
-            ) {
-                // If an error is thrown during verification or argument coercion,
-                // we still need to call cleanup to dispose of the stack frame
-                activation.cleanup();
-                return Err(e);
-            }
+            )?;
 
             // Retrieve the arguments from the Activation's stack frame.
             let args_vec: Vec<_>;
@@ -305,11 +305,7 @@ pub fn exec<'gc>(
 
             activation.context.avm2.push_call(mc, method);
 
-            let result = native_method(&mut activation, receiver, args);
-
-            activation.cleanup();
-
-            result
+            native_method(&mut activation, receiver, args)
         }
         MethodKind::Bytecode { .. } => {
             if method.body().is_none() {
@@ -323,7 +319,11 @@ pub fn exec<'gc>(
             // This used to be a one step called Activation::from_method,
             // but avoiding moving an Activation around helps perf
             let mut activation = Activation::from_nothing(activation.context);
-            if let Err(e) = activation.init_from_method(
+
+            // Clean up the stack frame and scope stack on every exit, including
+            // unwinding after a panic.
+            let mut activation = DropGuard::new(&mut activation, |activation| activation.cleanup());
+            activation.init_from_method(
                 method,
                 scope,
                 receiver,
@@ -332,12 +332,7 @@ pub fn exec<'gc>(
                 bound_superclass,
                 callee,
                 caller_dxns,
-            ) {
-                // If an error is thrown during verification or argument coercion,
-                // we still need to call cleanup to dispose of the stack frame
-                activation.cleanup();
-                return Err(e);
-            }
+            )?;
 
             #[cfg(feature = "tracy_avm")]
             let _span = {
@@ -357,11 +352,7 @@ pub fn exec<'gc>(
 
             activation.context.avm2.push_call(mc, method);
 
-            let result = activation.run_actions(method);
-
-            activation.cleanup();
-
-            result
+            activation.run_actions(method)
         }
     };
     activation.context.avm2.pop_call(mc);
@@ -378,12 +369,18 @@ impl fmt::Debug for BoundMethod<'_> {
     }
 }
 
-pub fn display_function<'gc>(output: &mut WString, method: Method<'gc>) {
+pub fn display_function(output: &mut WString, method: Method) {
     let bound_class = method.bound_class();
 
     if let Some(bound_class) = bound_class {
-        let name = bound_class.name().to_qualified_name_no_mc();
-        output.push_str(&name);
+        // Only classes in public namespaces are printed with their namespace;
+        // internal and private classes are printed with just their local name.
+        let name = bound_class.name();
+        if name.namespace().is_public() {
+            output.push_str(&name.to_qualified_name_no_mc());
+        } else {
+            output.push_str(&name.local_name());
+        }
     }
 
     // NOTE: The name of a bytecode method refers to the name of the trait that contains the method,
@@ -413,7 +410,7 @@ pub fn display_function<'gc>(output: &mut WString, method: Method<'gc>) {
                     TraitKind::Getter { .. } => output.push_utf8("get "),
                     _ => (),
                 }
-                if method_trait.name().namespace().is_namespace() {
+                if method_trait.name().namespace().is_public() {
                     output.push_str(&method_trait.name().to_qualified_name_no_mc());
                 } else {
                     output.push_str(&method_trait.name().local_name());

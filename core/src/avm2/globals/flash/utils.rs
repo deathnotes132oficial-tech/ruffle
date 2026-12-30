@@ -8,7 +8,6 @@ use crate::avm2::{Activation, Error, Value};
 use crate::string::AvmString;
 use crate::string::WString;
 use std::fmt::Write;
-use web_time::Instant;
 
 pub mod byte_array;
 pub mod dictionary;
@@ -21,10 +20,7 @@ pub fn get_timer<'gc>(
     _this: Value<'gc>,
     _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    Ok((Instant::now()
-        .duration_since(activation.context.start_time)
-        .as_millis() as u32)
-        .into())
+    Ok((activation.context.timers.get_timer().as_millis() as u32).into())
 }
 
 /// Implements `flash.utils.setInterval`
@@ -44,12 +40,12 @@ pub fn set_interval<'gc>(
     };
 
     let owner = activation.caller_movie_or_root();
-    Ok(Value::Integer(activation.context.timers.add_timer(
-        callback,
-        interval as i32,
-        false,
-        owner,
-    )))
+    let mc = activation.gc();
+    let id = activation
+        .context
+        .timers
+        .add_timer_with_id(mc, callback, interval as i32, false, owner);
+    Ok(Value::Integer(id))
 }
 
 /// Implements `flash.utils.clearInterval`
@@ -59,7 +55,7 @@ pub fn clear_interval<'gc>(
     args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let id = args.get_u32(0);
-    activation.context.timers.remove(id as i32);
+    activation.context.timers.remove_timer_by_id(id as i32);
     Ok(Value::Undefined)
 }
 
@@ -80,12 +76,12 @@ pub fn set_timeout<'gc>(
     };
 
     let owner = activation.caller_movie_or_root();
-    Ok(Value::Integer(activation.context.timers.add_timer(
-        callback,
-        interval as i32,
-        true,
-        owner,
-    )))
+    let mc = activation.gc();
+    let id = activation
+        .context
+        .timers
+        .add_timer_with_id(mc, callback, interval as i32, true, owner);
+    Ok(Value::Integer(id))
 }
 
 /// Implements `flash.utils.clearTimeout`
@@ -95,7 +91,7 @@ pub fn clear_timeout<'gc>(
     args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let id = args.get_u32(0);
-    activation.context.timers.remove(id as i32);
+    activation.context.timers.remove_timer_by_id(id as i32);
     Ok(Value::Undefined)
 }
 
@@ -195,7 +191,11 @@ pub fn get_qualified_superclass_name<'gc>(
     };
 
     if let Some(super_class) = class.super_class() {
-        Ok(super_class.name().to_qualified_name(activation.gc()).into())
+        let mc = activation.gc();
+        Ok(super_class
+            .dollar_removed_name(mc)
+            .to_qualified_name(mc)
+            .into())
     } else {
         Ok(Value::Null)
     }

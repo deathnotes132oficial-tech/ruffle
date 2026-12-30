@@ -16,13 +16,14 @@ use crate::runner::automation::perform_automated_event;
 use crate::runner::image_test::capture_and_compare_image;
 use crate::runner::trace::compare_trace_output;
 use crate::test::Test;
+use crate::util::read_bytes;
 use anyhow::{Result, anyhow};
 use ruffle_core::FloatDuration;
 use ruffle_core::backend::locale::DeterministicLocaleBackend;
 use ruffle_core::backend::navigator::NullExecutor;
 use ruffle_core::limits::ExecutionLimit;
 use ruffle_core::tag_utils::SwfMovieData;
-use ruffle_core::{Player, PlayerBuilder};
+use ruffle_core::{Player, PlayerBuilder, TimerClock};
 use ruffle_input_format::InputInjector;
 use ruffle_render::backend::{RenderBackend, ViewportDimensions};
 use ruffle_socket_format::SocketEvent;
@@ -68,12 +69,9 @@ impl TestRunner {
         renderer: Option<(Box<dyn RenderInterface>, Box<dyn RenderBackend>)>,
         viewport_dimensions: ViewportDimensions,
     ) -> Result<Self> {
-        if test.options.num_frames.is_none() && test.options.num_ticks.is_none() {
-            return Err(anyhow!(
-                "Test {} must specify at least one of num_frames or num_ticks",
-                test.name
-            ));
-        }
+        let Some(remaining_iterations) = test.options.num_ticks else {
+            return Err(anyhow!("Test {} must specify num_ticks", test.name));
+        };
 
         let executor = NullExecutor::new();
 
@@ -87,6 +85,22 @@ impl TestRunner {
 
         let log = TestLogBackend::new(test.options.log_warnings);
         let (fs_command_provider, fs_commands) = TestFsCommandProvider::new();
+        let initial_storage = test
+            .options
+            .shared_objects
+            .iter()
+            .filter_map(|(name, config)| config.load.as_ref().map(|fixture| (name, fixture)))
+            .map(|(name, fixture)| {
+                let path = test.root_path.join(format!("{fixture}.sol"))?;
+                let bytes = read_bytes(&path).map_err(|error| {
+                    anyhow!(
+                        "Failed to read initial SharedObject fixture '{}': {error}",
+                        path.as_str()
+                    )
+                })?;
+                Ok((name.clone(), bytes))
+            })
+            .collect::<Result<HashMap<_, _>>>()?;
         let navigator = TestNavigatorBackend::new(
             test.root_path.clone(),
             &executor,
@@ -98,7 +112,10 @@ impl TestRunner {
             .with_log(log.clone())
             .with_navigator(navigator)
             .with_locale(DeterministicLocaleBackend::default())
-            .with_storage(Box::new(TestStorageBackend::new()))
+            .with_timer_clock(TimerClock::Ticks)
+            .with_storage(Box::new(TestStorageBackend::with_initial_data(
+                initial_storage,
+            )))
             .with_max_execution_duration(Duration::from_secs(300))
             .with_fs_commands(Box::new(fs_command_provider))
             .with_ui(TestUiBackend::new(
@@ -133,12 +150,6 @@ impl TestRunner {
             .apply(&mut player.lock().unwrap());
 
         let images = test.options.image_comparisons.clone();
-
-        let remaining_iterations = test
-            .options
-            .num_frames
-            .or(test.options.num_ticks)
-            .expect("valid iteration count");
 
         Ok(Self {
             root_path: test.root_path.clone(),
@@ -181,9 +192,14 @@ impl TestRunner {
     pub fn tick(&mut self) -> Result<TestStatus> {
         use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
-        let unwind_result = catch_unwind(AssertUnwindSafe(|| self.do_tick()));
+        // `test` injects input events and renders, which can panic too.
+        let unwind_result = catch_unwind(AssertUnwindSafe(|| {
+            self.do_tick();
+
+            self.test()
+        }));
         match (unwind_result, &self.options.known_failure) {
-            (Ok(()), _) => (),
+            (Ok(result), _) => result?,
             (Err(panic), KnownFailure::Panic { message }) => {
                 let actual = panic_payload_as_string(panic);
                 if actual.contains(message) {
@@ -198,8 +214,6 @@ impl TestRunner {
             (Err(panic), _) => resume_unwind(panic),
         }
 
-        self.test()?;
-
         match self.remaining_iterations {
             0 => self.last_test().map(|_| TestStatus::Finished),
             _ if self.options.sleep_to_meet_frame_rate => {
@@ -210,7 +224,7 @@ impl TestRunner {
                 //
                 // Note that when Ruffle actually runs frames, we can
                 // execute frames faster than this in order to 'catch up'
-                // if we've fallen behind. However, in order to make regression
+                // if we've fallen behind. However, in order to make conformance
                 // tests deterministic, we always call 'update_timers' with
                 // an elapsed time of 'frame_time'. By sleeping for 'frame_time_duration',
                 // we ensure that the result of 'flash.utils.getTimer()' is consistent
@@ -234,13 +248,7 @@ impl TestRunner {
         }
         self.preloaded = true;
 
-        if self.options.num_ticks.is_some() {
-            self.player.lock().unwrap().tick(self.frame_time);
-        } else {
-            self.player.lock().unwrap().run_frame();
-            self.player.lock().unwrap().update_timers(self.frame_time);
-            self.player.lock().unwrap().audio_mut().tick();
-        }
+        self.player.lock().unwrap().tick(self.frame_time);
         self.remaining_iterations -= 1;
         self.current_iteration += 1;
         self.executor.run();
@@ -286,8 +294,9 @@ impl TestRunner {
             let mut player = self.player.lock().unwrap();
             perform_automated_event(evt, &mut player);
         });
-        // Rendering has side-effects (such as processing 'DisplayObject.scrollRect' updates)
-        self.player.lock().unwrap().render();
+        // Rendering has side-effects (such as processing 'DisplayObject.scrollRect' updates).
+        // The frame itself doesn't have to be drawn, as capturing an image renders again.
+        self.player.lock().unwrap().render_no_draw();
 
         let trigger = ImageTrigger::SpecificIteration(self.current_iteration);
         if let Some((name, comp)) = self.take_image_comparison_by_trigger(trigger) {

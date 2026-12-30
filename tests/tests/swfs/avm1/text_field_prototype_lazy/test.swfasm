@@ -1,0 +1,19 @@
+// See test.as.
+Swf(
+    version: 8,
+    frame_rate: 12,
+    tags: [
+        FileAttributes(),
+        SetBackgroundColor("#FFFFFF"),
+
+        // Frame 1
+        DoAction(Rascal(file: "test.as")),
+        DefineEditText(id: 1, bounds: (width: 0, height: 0)),
+        ShowFrame,
+
+        // Frame 2
+        PlaceObject2(depth: 1, character: 1, name: "t"),
+        ShowFrame,
+        End,
+    ],
+)

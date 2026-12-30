@@ -7,7 +7,8 @@ use crate::avm2::error::{
     make_error_1115,
 };
 use crate::avm2::function::{FunctionArgs, exec};
-use crate::avm2::object::{NamespaceObject, Object, TObject};
+use crate::avm2::index::ArrayIndex;
+use crate::avm2::object::{FunctionObject, NamespaceObject, Object, TObject};
 use crate::avm2::property::Property;
 use crate::avm2::script::TranslationUnit;
 use crate::avm2::vtable::VTable;
@@ -641,15 +642,12 @@ impl<'gc> Value<'gc> {
 
     // If the current value represents an index (a unsigned integer less than u32::MAX),
     // then return that value. Returns None otherwise.
-    pub fn try_as_index(&self) -> Option<usize> {
-        Some(match self {
-            value @ Value::Integer(num) if value.is_u32() => *num as usize,
-            value @ Value::Number(num) if value.is_u32() && *num < u32::MAX as f64 => {
-                assert!(num.is_finite());
-                *num as usize
-            }
-            _ => return None,
-        })
+    pub fn try_as_index(&self) -> Option<ArrayIndex> {
+        match self {
+            Value::Integer(num) => ArrayIndex::from_i32(*num),
+            Value::Number(num) => ArrayIndex::from_f64(*num),
+            _ => None,
+        }
     }
 
     /// Yields `true` if the given value is an unboxed primitive value.
@@ -977,34 +975,15 @@ impl<'gc> Value<'gc> {
                     // avmplus has a special case for XML and XMLList objects, so we need one as well
                     // https://github.com/adobe/avmplus/blob/858d034a3bd3a54d9b70909386435cf4aec81d21/core/Toplevel.cpp#L629-L634
                     if (object.as_xml_object().is_some() || object.as_xml_list_object().is_some())
-                        && multiname.contains_public_namespace()
+                        && multiname.contains_public_unnamed_namespace()
                     {
                         return object.get_property_local(multiname, activation);
                     }
-
-                    if let Some(bound_method) = object.get_bound_method(disp_id) {
-                        return Ok(bound_method.into());
-                    }
-
-                    let bound_method = vtable
-                        .make_bound_method(activation.context, *self, disp_id)
-                        .expect("Method should exist");
-
-                    // TODO: Bound methods should be cached on the Method in a
-                    // WeakKeyHashMap<Value, FunctionObject>, not on the Object
-                    object.install_bound_method(activation.gc(), disp_id, bound_method);
-
-                    Ok(bound_method.into())
-                } else {
-                    let bound_method = vtable
-                        .make_bound_method(activation.context, *self, disp_id)
-                        .expect("Method should exist");
-
-                    // TODO: Bound methods should be cached on the Method in a
-                    // WeakKeyHashMap<Value, FunctionObject>, not on the Object
-
-                    Ok(bound_method.into())
                 }
+
+                let bound_method = self.get_bound_method(activation, disp_id);
+
+                Ok(bound_method.into())
             }
             Some(Property::Virtual { get: Some(get), .. }) => {
                 self.call_method_with_args(get, FunctionArgs::empty(), activation)
@@ -1088,7 +1067,7 @@ impl<'gc> Value<'gc> {
                 if let Some(object) = self.as_object() {
                     // Similar to the get_property special case for XML/XMLList.
                     if (object.as_xml_object().is_some() || object.as_xml_list_object().is_some())
-                        && multiname.contains_public_namespace()
+                        && multiname.contains_public_unnamed_namespace()
                     {
                         return object.set_property_local(multiname, value, activation);
                     }
@@ -1304,14 +1283,6 @@ impl<'gc> Value<'gc> {
         arguments: FunctionArgs<'_, 'gc>,
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
-        // TODO: Bound methods should be cached on the Method in a
-        // WeakKeyHashMap<Value, FunctionObject>, not on the Object
-        if let Some(object) = self.as_object()
-            && let Some(bound_method) = object.get_bound_method(id)
-        {
-            return bound_method.call(activation, *self, arguments);
-        }
-
         let vtable = self.vtable(activation);
 
         let full_method = vtable.get_full_method(id).expect("Method should exist");
@@ -1329,13 +1300,10 @@ impl<'gc> Value<'gc> {
             );
         }
 
-        let bound_method = VTable::bind_method(activation.context, *self, full_method);
+        // Slow path: This method requires an `arguments` object, which means
+        // we need to allocate a `FunctionObject`.
 
-        // TODO: Bound methods should be cached on the Method in a
-        // WeakKeyHashMap<Value, FunctionObject>, not on the Object
-        if let Some(object) = self.as_object() {
-            object.install_bound_method(activation.gc(), id, bound_method);
-        }
+        let bound_method = self.get_bound_method(activation, id);
 
         bound_method.call(activation, *self, arguments)
     }
@@ -1365,7 +1333,7 @@ impl<'gc> Value<'gc> {
                         // Similar to the get_property special case for XML/XMLList.
                         if (object.as_xml_object().is_some()
                             || object.as_xml_list_object().is_some())
-                            && multiname.contains_public_namespace()
+                            && multiname.contains_public_unnamed_namespace()
                         {
                             return object.delete_property_local(activation, multiname);
                         }
@@ -1470,6 +1438,32 @@ impl<'gc> Value<'gc> {
 
                 value.construct(activation, arguments)
             }
+        }
+    }
+
+    /// Get a bound `FunctionObject` with this `Value` as its receiver for a
+    /// method with the given `disp_id` on this `Value`'s vtable.
+    ///
+    /// If no such `FunctionObject` has been created yet, this method will
+    /// create one and cache it.
+    pub fn get_bound_method(
+        &self,
+        activation: &mut Activation<'_, 'gc>,
+        disp_id: usize,
+    ) -> FunctionObject<'gc> {
+        // TODO: Bound methods should be cached on the Method in a
+        // WeakKeyHashMap<Value, FunctionObject>, not on the Object. In avmplus,
+        // bound methods are cached on primitives too.
+        let vtable = self.vtable(activation);
+
+        if let Some(bound_method) = self.as_object().and_then(|o| o.get_bound_method(disp_id)) {
+            bound_method
+        } else {
+            let bound_method = vtable.make_bound_method(activation.context, *self, disp_id);
+            if let Some(object) = self.as_object() {
+                object.install_bound_method(activation.gc(), disp_id, bound_method);
+            }
+            bound_method
         }
     }
 
@@ -1864,6 +1858,10 @@ impl<'gc> Value<'gc> {
             (Value::String(a), Value::String(b)) => Ok(a == b),
             (Value::Bool(a), Value::Bool(b)) => Ok(a == b),
             (Value::Object(a), Value::Object(b)) => Ok(Object::ptr_eq(*a, *b)),
+            // Unlike other objects, namespaces aren't converted to primitives.
+            (Value::Object(o), _) | (_, Value::Object(o)) if o.as_namespace_object().is_some() => {
+                Ok(false)
+            }
             (Value::Undefined, Value::Null) => Ok(true),
             (Value::Null, Value::Undefined) => Ok(true),
             (Value::Number(_) | Value::Integer(_), Value::String(_)) => {

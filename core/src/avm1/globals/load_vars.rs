@@ -1,7 +1,7 @@
 //! AVM1 LoadVars object
 //! TODO: bytesLoaded, bytesTotal, contentType, addRequestHeader
 
-use crate::avm1::activation::Activation;
+use crate::avm1::activation::{Activation, form_request};
 use crate::avm1::error::Error;
 use crate::avm1::function::ExecutionReason;
 use crate::avm1::property::Attribute;
@@ -9,6 +9,7 @@ use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations,
 use crate::avm1::{Object, Value};
 use crate::avm1_stub;
 use crate::backend::navigator::{NavigationMethod, Request};
+use crate::config::NetworkingAccessMode;
 use crate::string::AvmString;
 use ruffle_macros::istr;
 use ruffle_wstr::WString;
@@ -18,13 +19,13 @@ const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     "send" => method(send; DONT_ENUM | DONT_DELETE);
     "sendAndLoad" => method(send_and_load; DONT_ENUM | DONT_DELETE);
     "decode" => method(decode; DONT_ENUM | DONT_DELETE);
-    "getBytesLoaded" => method(get_bytes_loaded; DONT_ENUM | DONT_DELETE);
-    "getBytesTotal" => method(get_bytes_total; DONT_ENUM | DONT_DELETE);
+    "getBytesLoaded" => method(@As2 get_bytes_loaded; DONT_ENUM | DONT_DELETE);
+    "getBytesTotal" => method(@As2 get_bytes_total; DONT_ENUM | DONT_DELETE);
     "toString" => method(to_string; DONT_ENUM | DONT_DELETE);
     "contentType" => value("application/x-www-form-urlencoded"; DONT_ENUM | DONT_DELETE);
-    "onLoad" => method(on_load; DONT_ENUM | DONT_DELETE);
-    "onData" => method(on_data; DONT_ENUM | DONT_DELETE);
-    "addRequestHeader" => method(add_request_header; DONT_ENUM | DONT_DELETE);
+    "onLoad" => method(@As2 on_load; DONT_ENUM | DONT_DELETE);
+    "onData" => method(@As2 on_data; DONT_ENUM | DONT_DELETE);
+    "addRequestHeader" => method(@As2 add_request_header; DONT_ENUM | DONT_DELETE);
 };
 
 pub fn create_class<'gc>(
@@ -95,7 +96,11 @@ fn load<'gc>(
         None => return Ok(false.into()),
     };
 
-    spawn_load_var_fetch(activation, this, url, None)?;
+    spawn_load_var_fetch(
+        activation,
+        this,
+        Request::get(url.to_utf8_lossy().into_owned()),
+    )?;
 
     Ok(true.into())
 }
@@ -145,10 +150,10 @@ fn send<'gc>(
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
     // `send` navigates the browser to a URL with the given query parameter.
-    let url = match args.get(0) {
-        Some(url) => url.coerce_to_string(activation)?,
-        None => return Ok(false.into()),
-    };
+    let url = args
+        .get(0)
+        .map(|url| url.coerce_to_string(activation))
+        .transpose()?;
 
     let window = match args.get(1) {
         Some(window) => window.coerce_to_string(activation)?,
@@ -161,22 +166,15 @@ fn send<'gc>(
         .coerce_to_string(activation)?;
     let method = NavigationMethod::from_method_str(&method_name).unwrap_or(NavigationMethod::Post);
 
-    use indexmap::IndexMap;
-
-    let mut form_values = IndexMap::new();
-    let keys = this.get_keys(activation, false);
-
-    for k in keys {
-        let v = this.get(k, activation);
-
-        form_values.insert(
-            k.to_string(),
-            v.ok()
-                .unwrap_or(Value::Undefined)
-                .coerce_to_string(activation)
-                .unwrap_or_else(|_| istr!("undefined"))
-                .to_string(),
+    let form_values = activation.object_into_form_values(this);
+    let Some(url) = url else {
+        return Ok(false.into());
+    };
+    if activation.context.allow_networking != NetworkingAccessMode::All {
+        tracing::warn!(
+            "Blocked LoadVars.send because allowNetworking disallows browser navigation"
         );
+        return Ok(true.into());
     }
 
     activation.context.navigator.navigate_to_url(
@@ -195,18 +193,25 @@ fn send_and_load<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     let url_val = args.get(0).cloned().unwrap_or(Value::Undefined);
     let url = url_val.coerce_to_string(activation)?;
-    let target = match args.get(1) {
-        Some(&Value::Object(o)) => o,
-        _ => return Ok(false.into()),
-    };
-
     let method_name = args
         .get(2)
         .unwrap_or(&Value::Undefined)
         .coerce_to_string(activation)?;
     let method = NavigationMethod::from_method_str(&method_name).unwrap_or(NavigationMethod::Post);
 
-    spawn_load_var_fetch(activation, target, url, Some((this, method)))?;
+    if this.as_display_object().is_some() {
+        return Ok(false.into());
+    }
+
+    let data = Value::from(this).coerce_to_string(activation)?;
+
+    let target = args.get(1).and_then(|v| v.as_object_ignoring_clip());
+    let Some(target) = target.filter(|o| o.as_display_object().is_none()) else {
+        return Ok(false.into());
+    };
+
+    let request = form_request(&url, &data.to_utf8_lossy(), method);
+    spawn_load_var_fetch(activation, target, request)?;
 
     Ok(true.into())
 }
@@ -251,22 +256,22 @@ fn to_string<'gc>(
 fn spawn_load_var_fetch<'gc>(
     activation: &mut Activation<'_, 'gc>,
     loader_object: Object<'gc>,
-    url: AvmString<'gc>,
-    send_object: Option<(Object<'gc>, NavigationMethod)>,
-) -> Result<Value<'gc>, Error<'gc>> {
-    let request = if let Some((send_object, method)) = send_object {
-        // Send properties from `send_object`.
-        activation.object_into_request(send_object, url, Some(method))
-    } else {
-        // Not sending any parameters.
-        Request::get(url.to_utf8_lossy().into_owned())
-    };
-
-    let future =
-        crate::loader::load_form_into_load_vars(activation.context, loader_object, request);
-    activation.context.navigator.spawn_future(future);
-
+    request: Request,
+) -> Result<(), Error<'gc>> {
     // Create hidden properties on object.
+    let loaded_string = istr!("loaded");
+
+    if !loader_object.has_property(activation, loaded_string) {
+        loader_object.define_value(
+            activation.gc(),
+            loaded_string,
+            false.into(),
+            Attribute::DONT_DELETE | Attribute::DONT_ENUM,
+        );
+    } else {
+        loader_object.set(loaded_string, false, activation)?;
+    }
+
     let bytes_loaded_string = istr!("_bytesLoaded");
 
     if !loader_object.has_property(activation, bytes_loaded_string) {
@@ -293,18 +298,13 @@ fn spawn_load_var_fetch<'gc>(
         loader_object.set(bytes_total_string, Value::Undefined, activation)?;
     }
 
-    let loaded_string = istr!("loaded");
-
-    if !loader_object.has_property(activation, loaded_string) {
-        loader_object.define_value(
-            activation.gc(),
-            loaded_string,
-            false.into(),
-            Attribute::DONT_DELETE | Attribute::DONT_ENUM,
-        );
+    if activation.context.allow_networking != NetworkingAccessMode::None {
+        let future =
+            crate::loader::load_form_into_load_vars(activation.context, loader_object, request);
+        activation.context.navigator.spawn_future(future);
     } else {
-        loader_object.set(loaded_string, false, activation)?;
+        tracing::warn!("Blocked LoadVars fetch because allowNetworking is set to none");
     }
 
-    Ok(true.into())
+    Ok(())
 }

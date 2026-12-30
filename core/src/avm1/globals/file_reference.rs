@@ -4,8 +4,10 @@ use std::cell::{Cell, RefCell};
 
 use crate::avm1::activation::Activation;
 use crate::avm1::error::Error;
+use crate::avm1::globals::date::Date;
+use crate::avm1::globals::object::define_listeners;
 use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
-use crate::avm1::{NativeObject, Object, Value};
+use crate::avm1::{Attribute, NativeObject, Object, Value};
 use crate::avm1_stub;
 use crate::backend::ui::{FileDialogSelection, FileFilter};
 use crate::string::AvmString;
@@ -24,6 +26,10 @@ impl<'gc> FileReferenceObject<'gc> {
         Self(Gc::new(mc, Default::default()))
     }
 
+    pub fn post_data(self) -> Option<AvmString<'gc>> {
+        self.0.post_data.get()
+    }
+
     pub fn init_from_file_selection(
         self,
         activation: &mut Activation<'_, 'gc>,
@@ -34,22 +40,18 @@ impl<'gc> FileReferenceObject<'gc> {
 
         self.0.is_initialised.set(true);
 
-        let date_proto = activation.prototypes().date_constructor;
-        if let Some(creation_time) = result.creation_time()
-            && let Ok(Value::Object(obj)) = date_proto.construct(
-                activation,
-                &[(creation_time.timestamp_millis() as f64).into()],
-            )
-        {
+        let date_proto = activation.resolve_prototype([istr!("Date")]);
+        if let Some(creation_time) = result.creation_time() {
+            let date = Date::from_utc(creation_time);
+            let native = NativeObject::Date(Gc::new(mc, date.into()));
+            let obj = Object::new_with_native(activation.strings(), date_proto, native);
             unlock!(write, FileReferenceData, creation_date).set(Some(obj));
         }
 
-        if let Some(modification_time) = result.modification_time()
-            && let Ok(Value::Object(obj)) = date_proto.construct(
-                activation,
-                &[(modification_time.timestamp_millis() as f64).into()],
-            )
-        {
+        if let Some(modification_time) = result.modification_time() {
+            let date = Date::from_utc(modification_time);
+            let native = NativeObject::Date(Gc::new(mc, date.into()));
+            let obj = Object::new_with_native(activation.strings(), date_proto, native);
             unlock!(write, FileReferenceData, modification_date).set(Some(obj));
         }
 
@@ -164,13 +166,14 @@ pub fn name<'gc>(
 }
 
 pub fn post_data<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Object<'gc>,
     _args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
     if let NativeObject::FileReference(file_ref) = this.native() {
         let post_data = file_ref.0.post_data.get();
-        return Ok(post_data.unwrap_or_else(|| istr!("")).into());
+
+        return Ok(post_data.map_or(Value::Undefined, Into::into));
     }
 
     Ok(Value::Undefined)
@@ -181,10 +184,17 @@ pub fn set_post_data<'gc>(
     this: Object<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let post_data = args
-        .get(0)
-        .unwrap_or(&Value::Undefined)
-        .coerce_to_string(activation)?;
+    let value = args.get(0).unwrap_or(&Value::Undefined);
+
+    if matches!(value, Value::Null) {
+        return Ok(Value::Undefined);
+    }
+
+    let post_data = value.coerce_to_string(activation)?;
+
+    if post_data.is_empty() {
+        return Ok(Value::Undefined);
+    }
 
     if let NativeObject::FileReference(file_ref) = this.native() {
         let write = Gc::write(activation.gc(), file_ref.0);
@@ -296,8 +306,10 @@ pub fn parse_file_filters<'gc>(
     value: Option<Value<'gc>>,
 ) -> Result<Option<Vec<FileFilter>>, Error<'gc>> {
     match value {
-        Some(Value::Object(array)) => parse_file_filter_array(activation, array),
-        Some(_) => Ok(None),
+        Some(value) => match value.as_object_ignoring_clip() {
+            Some(array) => parse_file_filter_array(activation, array),
+            None => Ok(None),
+        },
         None => Ok(Some(Vec::new())),
     }
 }
@@ -311,9 +323,8 @@ pub fn browse<'gc>(
         return Ok(Value::Undefined);
     }
 
-    let file_filters = match parse_file_filters(activation, args.first().copied())? {
-        Some(filters) => filters,
-        None => return Ok(false.into()),
+    let Some(file_filters) = parse_file_filters(activation, args.first().copied())? else {
+        return Ok(false.into());
     };
 
     let dialog = activation.context.ui.display_file_open_dialog(file_filters);
@@ -349,9 +360,8 @@ pub fn download<'gc>(
         let url_string = url.coerce_to_string(activation)?.to_string();
 
         // Invalid domain should bail out with false
-        let url = match Url::parse(&url_string) {
-            Ok(url) => url,
-            Err(_) => return Ok(false.into()),
+        let Ok(url) = Url::parse(&url_string) else {
+            return Ok(false.into());
         };
 
         let file_name = match args.get(1) {
@@ -408,9 +418,8 @@ pub fn upload<'gc>(
             let url_string = url.coerce_to_string(activation)?.to_string();
 
             // Invalid domain should bail out with false
-            let url = match Url::parse(&url_string) {
-                Ok(url) => url,
-                Err(_) => return Ok(false.into()),
+            let Ok(url) = Url::parse(&url_string) else {
+                return Ok(false.into());
             };
 
             // We should only allow uploads to http(s) urls
@@ -424,12 +433,21 @@ pub fn upload<'gc>(
                 None => "file".to_string(),
             };
 
+            let field_name = match args.get(1) {
+                Some(Value::Undefined | Value::Null) | None => "Filedata".to_string(),
+                Some(v) => v.coerce_to_string(activation)?.to_string(),
+            };
+
+            let post_data = file_reference.0.post_data.get().map(|s| s.to_string());
+
             let process = crate::loader::upload_file(
                 activation.context,
                 this,
                 url_string,
                 file_reference.0.data.borrow().clone(),
                 file_name,
+                field_name,
+                post_data,
             );
 
             activation.context.navigator.spawn_future(process);
@@ -452,5 +470,8 @@ fn constructor<'gc>(
         activation.gc(),
         NativeObject::FileReference(FileReferenceObject::new(activation.gc())),
     );
+
+    define_listeners(activation, this, [], Attribute::empty());
+
     Ok(Value::Undefined)
 }

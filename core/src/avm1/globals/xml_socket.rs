@@ -1,5 +1,6 @@
 use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
 use crate::avm1::{Activation, Error, ExecutionReason, NativeObject, Object, Value};
+use crate::config::NetworkingAccessMode;
 use crate::context::UpdateContext;
 use crate::display_object::TDisplayObject;
 use crate::socket::SocketHandle;
@@ -150,6 +151,10 @@ pub fn connect<'gc>(
             .unwrap_or(&Value::Undefined)
             .coerce_to_u16(activation)?;
 
+        if activation.context.allow_networking == NetworkingAccessMode::None {
+            return Ok(false.into());
+        }
+
         let UpdateContext {
             sockets, navigator, ..
         } = activation.context;
@@ -211,9 +216,7 @@ fn on_data<'gc>(
     this: Object<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let xml_constructor = activation.prototypes().xml_constructor;
-
-    if let Ok(xml) = xml_constructor.construct(activation, args) {
+    if let Ok(xml) = activation.instantiate_class_as_script([istr!("XML")], args) {
         let _ = this.call_method(istr!("onXML"), &[xml], activation, ExecutionReason::Special)?;
     } else {
         tracing::warn!("default XMLSocket.onData() received invalid XML; message ignored");

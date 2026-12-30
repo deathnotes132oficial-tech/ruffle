@@ -1,11 +1,10 @@
 use crate::drawing::Drawing;
 use crate::font::{FontMetrics, Glyph};
-use crate::prelude::*;
 use ruffle_render::shape_utils::{DrawCommand, FillRule};
 
 use std::cell::OnceCell;
 use std::sync::Arc;
-use swf::FillStyle;
+use swf::{Color, FillStyle, Point, Twips};
 
 struct GlyphToDrawing<'a>(&'a mut Drawing);
 
@@ -113,15 +112,11 @@ impl FontFace {
 
         // [NA] TODO: This is technically correct for just Kerning, but in practice kerning comes in many forms.
         // We need to support GPOS to do better at this, but that's a bigger change to font rendering as a whole.
-        let might_have_kerning = face
-            .tables()
-            .kern
-            .map(|k| {
-                k.subtables
-                    .into_iter()
-                    .any(|sub| sub.horizontal && !sub.has_state_machine)
-            })
-            .unwrap_or_default();
+        let might_have_kerning = face.tables().kern.is_some_and(|k| {
+            k.subtables
+                .into_iter()
+                .any(|sub| sub.horizontal && !sub.has_state_machine)
+        });
 
         Ok(Self {
             data,

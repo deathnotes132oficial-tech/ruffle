@@ -1040,17 +1040,6 @@ impl ThresholdOperation {
             None
         }
     }
-
-    pub fn matches(&self, value: u32, masked_threshold: u32) -> bool {
-        match self {
-            ThresholdOperation::Equals => value == masked_threshold,
-            ThresholdOperation::NotEquals => value != masked_threshold,
-            ThresholdOperation::LessThan => value < masked_threshold,
-            ThresholdOperation::LessThanOrEquals => value <= masked_threshold,
-            ThresholdOperation::GreaterThan => value > masked_threshold,
-            ThresholdOperation::GreaterThanOrEquals => value >= masked_threshold,
-        }
-    }
 }
 
 /// A `BitmapData`'s pixel buffer, with its size reported to the garbage

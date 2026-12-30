@@ -73,7 +73,7 @@ mod text_format;
 mod text_renderer;
 pub(crate) mod text_snapshot;
 pub(crate) mod transform;
-mod video;
+pub(crate) mod video;
 pub(crate) mod xml;
 mod xml_node;
 pub(crate) mod xml_socket;
@@ -319,17 +319,19 @@ pub fn create_timer<'gc>(
     // `setInterval` was added in Flash Player 6 but is not version-gated.
     use crate::timer::TimerCallback;
 
-    let (callback, interval) = match args.get(0) {
-        Some(Value::Object(o)) if o.as_function().is_some() => (
+    let callback_object = args.get(0).and_then(|v| v.as_object_ignoring_clip());
+
+    let (callback, interval) = match callback_object {
+        Some(o) if o.as_function().is_some() => (
             TimerCallback::Avm1Function {
-                func: *o,
+                func: o,
                 params: args.get(2..).unwrap_or_default().to_vec(),
             },
             args.get(1),
         ),
-        Some(Value::Object(o)) => (
+        Some(o) => (
             TimerCallback::Avm1Method {
-                this: *o,
+                this: o,
                 method_name: args
                     .get(1)
                     .unwrap_or(&Value::Undefined)
@@ -351,10 +353,11 @@ pub fn create_timer<'gc>(
     //
     // We start the timer immediately
     let owner = activation.base_clip().movie();
+    let mc = activation.gc();
     let id = activation
         .context
         .timers
-        .add_timer(callback, interval, is_timeout, owner);
+        .add_timer_with_id(mc, callback, interval, is_timeout, owner);
 
     Ok(id.into())
 }
@@ -368,7 +371,7 @@ pub fn clear_interval<'gc>(
         .get(0)
         .unwrap_or(&Value::Undefined)
         .coerce_to_i32(activation)?;
-    if !activation.context.timers.remove(id) {
+    if !activation.context.timers.remove_timer_by_id(id) {
         tracing::info!("clearInterval: Timer {} does not exist", id);
     }
 
@@ -485,16 +488,9 @@ pub fn unescape<'gc>(
 pub struct SystemPrototypes<'gc> {
     pub object: Object<'gc>,
     pub object_constructor: Object<'gc>,
-    pub array_constructor: Object<'gc>,
-    pub xml_node_constructor: Object<'gc>,
-    pub xml_constructor: Object<'gc>,
-    pub shared_object_constructor: Object<'gc>,
-    pub date_constructor: Object<'gc>,
-    pub bitmap_data: Object<'gc>,
-    pub file_reference: Object<'gc>,
 }
 
-pub fn load_playerglobal<'gc>(context: &mut UpdateContext<'gc>) {
+pub fn load_playerglobal(context: &mut UpdateContext) {
     let movie_data = SwfMovieData::from_data(PLAYERGLOBAL, "file:///".into(), None, None)
         .expect("playerglobal_avm1.swf should be valid");
     let movie = SwfMovie::new(context.gc(), movie_data);
@@ -600,11 +596,12 @@ pub fn create_globals<'gc>(
     let globals = Object::new_without_proto(context.gc());
     let decls = declare_properties! {
         // ASnative doesn't seem to have an ASnative index (searched in `ASnative(0..10000, 0..10000)`).
-        "ASnative" => method(asnative::asnative; DONT_ENUM);
+        // It also has no `__proto__`!
+        "ASnative" => method(@Bare asnative::asnative; DONT_ENUM);
         // TODO: ASconstructor
         "Object" => value(object.constr; DONT_ENUM);
         "Function" => value(function.constr; DONT_ENUM | VERSION_6);
-        // TODO: enableDebugConsole - is this only present in the debugger version of FP?
+        // skipped: enableDebugConsole - this is only present in the debugger version of FP
         "NaN" => property(get_nan; DONT_ENUM);
         "Infinity" => property(get_infinity; DONT_ENUM);
 
@@ -777,13 +774,6 @@ pub fn create_globals<'gc>(
         SystemPrototypes {
             object: object.proto,
             object_constructor: object.constr,
-            array_constructor: array.constr,
-            xml_node_constructor: xmlnode.constr,
-            xml_constructor: xml.constr,
-            shared_object_constructor: shared_object.constr,
-            date_constructor: date.constr,
-            bitmap_data: bitmap_data.proto,
-            file_reference: file_reference.proto,
         },
         globals,
     )

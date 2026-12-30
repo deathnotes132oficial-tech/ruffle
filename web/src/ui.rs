@@ -35,7 +35,7 @@ impl WebFileSelection {
         let (file_name, modification_time) = cfg_select! {
             target_arch = "wasm32" => (
                 handle.file_name(),
-                DateTime::from_timestamp(handle.inner().last_modified() as i64, 0),
+                DateTime::from_timestamp_millis(handle.inner().last_modified() as i64),
             ),
             _ => (String::new(), None),
         };
@@ -154,7 +154,7 @@ impl WebUiBackend {
             canvas: canvas.clone(),
             cursor_visible: true,
             cursor: MouseCursor::Arrow,
-            clipboard_content: "".into(),
+            clipboard_content: String::new(),
             dialog_open: false,
             use_canvas_font_renderer,
             font_atlases: FontAtlases::new(),

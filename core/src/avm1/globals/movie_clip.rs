@@ -10,18 +10,19 @@ use crate::avm1::{self, ArrayBuilder, Object, Value};
 use crate::backend::navigator::NavigationMethod;
 use crate::context::UpdateContext;
 use crate::display_object::{
-    Bitmap, BoundsMode, EditText, GotoInfo, MovieClip, StopOrPlay, TInteractiveObject,
+    Bitmap, BoundsMode, Depth, DisplayObject, EditText, GotoInfo, HitTestOptions, MovieClip,
+    StopOrPlay, TDisplayObject, TDisplayObjectContainer, TInteractiveObject,
 };
 use crate::ecma_conversions::f64_to_wrapping_i32;
-use crate::prelude::*;
 use crate::string::AvmString;
 use crate::vminterface::Instantiator;
 use crate::{avm_error, avm_warn, avm1_stub};
 use ruffle_macros::istr;
+use ruffle_render::matrix::Matrix;
 use ruffle_render::shape_utils::{DrawCommand, GradientType};
 use swf::{
-    FillStyle, Fixed8, Gradient, GradientInterpolation, GradientRecord, GradientSpread,
-    LineCapStyle, LineJoinStyle, LineStyle,
+    Color, FillStyle, Fixed8, Gradient, GradientInterpolation, GradientRecord, GradientSpread,
+    LineCapStyle, LineJoinStyle, LineStyle, Point, Rectangle, Twips,
 };
 
 macro_rules! mc_method {
@@ -77,10 +78,10 @@ const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     "transform" => property(mc_getter!(transform), mc_setter!(set_transform); DONT_ENUM | VERSION_8);
     "blendMode" => property(mc_getter!(blend_mode), mc_setter!(set_blend_mode); DONT_DELETE | DONT_ENUM | VERSION_8);
     "scale9Grid" => property(mc_getter!(scale_9_grid), mc_setter!(set_scale_9_grid); DONT_DELETE | DONT_ENUM | VERSION_8);
-    "getURL" => method(mc_method!(get_url); DONT_ENUM | DONT_DELETE);
-    "unloadMovie" => method(mc_method!(unload_movie); DONT_ENUM | DONT_DELETE);
-    "loadVariables" => method(mc_method!(load_variables); DONT_ENUM | DONT_DELETE);
-    "loadMovie" => method(mc_method!(load_movie); DONT_ENUM | DONT_DELETE);
+    "getURL" => method(@As2 mc_method!(get_url); DONT_ENUM | DONT_DELETE);
+    "unloadMovie" => method(@As2 mc_method!(unload_movie); DONT_ENUM | DONT_DELETE);
+    "loadVariables" => method(@As2 mc_method!(load_variables); DONT_ENUM | DONT_DELETE);
+    "loadMovie" => method(@As2 mc_method!(load_movie); DONT_ENUM | DONT_DELETE);
     "attachMovie" => method(mc_method!(attach_movie); DONT_ENUM | DONT_DELETE);
     "swapDepths" => method(mc_method!(swap_depths); DONT_ENUM | DONT_DELETE);
     "localToGlobal" => method(mc_method!(local_to_global); DONT_ENUM | DONT_DELETE);
@@ -119,7 +120,7 @@ const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     "lineGradientStyle" => method(mc_method!(line_gradient_style); DONT_ENUM | DONT_DELETE | VERSION_8);
     "beginBitmapFill" => method(mc_method!(begin_bitmap_fill); DONT_ENUM | DONT_DELETE | VERSION_8);
     "createTextField" => method(mc_method!(create_text_field); DONT_ENUM | DONT_DELETE);
-    "getTextSnapshot" => method(get_text_snapshot; DONT_ENUM | DONT_DELETE);
+    "getTextSnapshot" => method(@As2 get_text_snapshot; DONT_ENUM | DONT_DELETE);
     // NOTE: `focusEnabled` is not a built-in property of MovieClip.
     // NOTE: `tabEnabled` is not a built-in property of MovieClip.
     // NOTE: `tabChildren` is not a built-in property of MovieClip.
@@ -140,8 +141,8 @@ pub fn new_rectangle<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     let x = rectangle.x_min.to_pixels();
     let y = rectangle.y_min.to_pixels();
-    let width = rectangle.width().to_pixels();
-    let height = rectangle.height().to_pixels();
+    let width = rectangle.wrapping_width().to_pixels();
+    let height = rectangle.wrapping_height().to_pixels();
 
     activation.instantiate_class_as_script(
         [istr!("flash"), istr!("geom"), istr!("Rectangle")],
@@ -164,10 +165,10 @@ pub fn object_to_rectangle<'gc>(
     }
     let [x, y, width, height] = values;
     Ok(Some(Rectangle {
-        x_min: Twips::from_pixels_i32(x),
-        x_max: Twips::from_pixels_i32(x + width),
-        y_min: Twips::from_pixels_i32(y),
-        y_max: Twips::from_pixels_i32(y + height),
+        x_min: Twips::from_pixels_i32_wrapping(x),
+        x_max: Twips::from_pixels_i32_wrapping(x.wrapping_add(width)),
+        y_min: Twips::from_pixels_i32_wrapping(y),
+        y_max: Twips::from_pixels_i32_wrapping(y.wrapping_add(height)),
     }))
 }
 
@@ -237,8 +238,7 @@ pub fn hit_test<'gc>(
         let y = args.get(1).unwrap().coerce_to_f64(activation)?;
         let shape = args
             .get(2)
-            .map(|v| v.as_bool(activation.swf_version()))
-            .unwrap_or(false);
+            .is_some_and(|v| v.as_bool(activation.swf_version()));
         if x.is_finite() && y.is_finite() {
             // The docs say the point is in "Stage coordinates", but actually they are in root coordinates.
             // root can be moved via _root._x etc., so we actually have to transform from root to world space.
@@ -270,7 +270,7 @@ fn attach_bitmap<'gc>(
     activation: &mut Activation<'_, 'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if let [Value::Object(bitmap_data), ..] = args
+    if let Some(bitmap_data) = args.get(0).and_then(|v| v.as_object_ignoring_clip())
         && let NativeObject::BitmapData(bitmap_data) = bitmap_data.native()
         && let Some(depth) = args.get(1)
     {
@@ -309,7 +309,7 @@ fn attach_audio<'gc>(
     activation: &mut Activation<'_, 'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if let [Value::Object(netstream_obj), ..] = args {
+    if let Some(netstream_obj) = args.get(0).and_then(|v| v.as_object_ignoring_clip()) {
         if let NativeObject::NetStream(netstream) = netstream_obj.native() {
             movie_clip.attach_audio(activation.context, Some(netstream));
         }
@@ -411,11 +411,8 @@ fn line_gradient_style<'gc>(
             // Silently fail if too many arguments are passed.
             return Ok(Value::Undefined);
         }
-        let gradient_type = if let Some(gradient) =
-            parse_gradient_type(gradient_type.coerce_to_string(activation)?)
-        {
-            gradient
-        } else {
+        let Some(gradient_type) = parse_gradient_type(gradient_type.coerce_to_string(activation)?)
+        else {
             avm_warn!(
                 activation,
                 "lineGradientStyle() received invalid fill type {:?}",
@@ -426,11 +423,9 @@ fn line_gradient_style<'gc>(
         let colors = colors.coerce_to_object_or_bare(activation)?;
         let alphas = alphas.coerce_to_object_or_bare(activation)?;
         let ratios = ratios.coerce_to_object_or_bare(activation)?;
-        let records = if let Some(records) =
+        let Some(records) =
             build_gradient_records(activation, "lineGradientStyle()", colors, alphas, ratios)?
-        {
-            records
-        } else {
+        else {
             return Ok(Value::Undefined);
         };
         let matrix = matrix.coerce_to_object_or_bare(activation)?;
@@ -552,7 +547,10 @@ fn begin_fill<'gc>(
     activation: &mut Activation<'_, 'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if let Some(rgb) = args.get(0) {
+    // Note: FP treats undefined as no fill
+    if let Some(rgb) = args.get(0)
+        && rgb != &Value::Undefined
+    {
         let rgb = rgb.coerce_to_u32(activation)?;
         let alpha = if let Some(alpha) = args.get(1) {
             alpha.coerce_to_f64(activation)?.clamp(0.0, 100.0)
@@ -575,7 +573,9 @@ fn begin_bitmap_fill<'gc>(
     activation: &mut Activation<'_, 'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let fill_style = if let [Value::Object(bitmap_data), ..] = args {
+    let bitmap_data = args.get(0).and_then(|v| v.as_object_ignoring_clip());
+
+    let fill_style = if let Some(bitmap_data) = bitmap_data {
         if let NativeObject::BitmapData(bitmap_data) = bitmap_data.native() {
             // Register the bitmap data with the drawing.
             let handle = bitmap_data.bitmap_handle(activation.gc(), activation.context.renderer);
@@ -640,11 +640,8 @@ fn begin_gradient_fill<'gc>(
             // Silently fail if too many arguments are passed.
             return Ok(Value::Undefined);
         }
-        let gradient_type = if let Some(gradient) =
-            parse_gradient_type(gradient_type.coerce_to_string(activation)?)
-        {
-            gradient
-        } else {
+        let Some(gradient_type) = parse_gradient_type(gradient_type.coerce_to_string(activation)?)
+        else {
             avm_warn!(
                 activation,
                 "beginGradientFill() received invalid fill type {:?}",
@@ -655,11 +652,9 @@ fn begin_gradient_fill<'gc>(
         let colors = colors.coerce_to_object_or_bare(activation)?;
         let alphas = alphas.coerce_to_object_or_bare(activation)?;
         let ratios = ratios.coerce_to_object_or_bare(activation)?;
-        let records = if let Some(records) =
+        let Some(records) =
             build_gradient_records(activation, "beginGradientFill()", colors, alphas, ratios)?
-        {
-            records
-        } else {
+        else {
             return Ok(Value::Undefined);
         };
         let matrix = matrix.coerce_to_object_or_bare(activation)?;
@@ -800,11 +795,7 @@ fn attach_movie<'gc>(
         // Set name and attach to parent.
         new_clip.set_name(activation.gc(), new_instance_name);
         movie_clip.replace_at_depth(activation.context, new_clip, depth);
-        let init_object = if let Some(Value::Object(init_object)) = init_object {
-            Some(init_object.to_owned())
-        } else {
-            None
-        };
+        let init_object = init_object.and_then(|v| v.as_object_ignoring_clip());
         new_clip.post_instantiation(activation.context, init_object, Instantiator::Avm1, true);
 
         Ok(new_clip.object1_or_undef())
@@ -1237,8 +1228,7 @@ fn start_drag<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     let lock_center = args
         .get(0)
-        .map(|o| o.as_bool(activation.swf_version()))
-        .unwrap_or(false);
+        .is_some_and(|o| o.as_bool(activation.swf_version()));
 
     let constraint_args = if args.len() > 1 {
         let x_min = args
@@ -1360,10 +1350,7 @@ fn swap_depths<'gc>(
         return Ok(Value::Undefined);
     }
 
-    let mut parent = if let Some(parent) = movie_clip.avm1_parent().and_then(|o| o.as_movie_clip())
-    {
-        parent
-    } else {
+    let Some(mut parent) = movie_clip.avm1_parent().and_then(|o| o.as_movie_clip()) else {
         return Ok(Value::Undefined);
     };
 
@@ -1407,7 +1394,7 @@ fn local_to_global<'gc>(
     activation: &mut Activation<'_, 'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if let Value::Object(point) = args.get(0).unwrap_or(&Value::Undefined) {
+    if let Some(point) = args.get(0).and_then(|v| v.as_object_ignoring_clip()) {
         // localToGlobal does no coercion; it fails if the properties are not numbers.
         // It does not search the prototype chain and ignores virtual properties.
         if let (Value::Number(x), Value::Number(y)) = (
@@ -1573,7 +1560,7 @@ fn global_to_local<'gc>(
     activation: &mut Activation<'_, 'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if let Value::Object(point) = args.get(0).unwrap_or(&Value::Undefined) {
+    if let Some(point) = args.get(0).and_then(|v| v.as_object_ignoring_clip()) {
         // globalToLocal does no coercion; it fails if the properties are not numbers.
         // It does not search the prototype chain and ignores virtual properties.
         if let (Value::Number(x), Value::Number(y)) = (
@@ -1713,18 +1700,17 @@ fn blend_mode<'gc>(
     this: MovieClip<'gc>,
     activation: &mut Activation<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let mode = AvmString::new_utf8(activation.gc(), this.blend_mode().to_string());
-    Ok(mode.into())
+    Ok(this.blend_mode().to_avm1_value(activation))
 }
 
 fn set_blend_mode<'gc>(
     this: MovieClip<'gc>,
-    _activation: &mut Activation<'_, 'gc>,
+    activation: &mut Activation<'_, 'gc>,
     value: Value<'gc>,
 ) -> Result<(), Error<'gc>> {
     // No-op if value is not a valid blend mode.
-    if let Some(mode) = value.as_blend_mode() {
-        this.set_blend_mode(mode.into());
+    if let Some(mode) = value.as_blend_mode(activation.context.player_version) {
+        this.set_blend_mode(mode);
     } else {
         tracing::error!("Unknown blend mode {value:?}");
     }
@@ -1791,18 +1777,7 @@ fn set_filters<'gc>(
     activation: &mut Activation<'_, 'gc>,
     value: Value<'gc>,
 ) -> Result<(), Error<'gc>> {
-    let mut filters = vec![];
-    if let Value::Object(value) = value {
-        for index in value.get_keys(activation, false).into_iter().rev() {
-            let filter_object = value
-                .get(index, activation)?
-                .coerce_to_object_or_bare(activation)?;
-            if let Some(filter) = bitmap_filter::avm1_to_filter(filter_object, activation.context) {
-                filters.push(filter);
-            }
-        }
-    }
-    this.set_filters(filters.into_boxed_slice());
+    this.set_filters(bitmap_filter::value_to_filters(activation, value)?);
     Ok(())
 }
 
