@@ -18,7 +18,7 @@ pub fn weak_keys_are_collected(
 ) -> Result<(), libtest_mimic::Failed> {
     let test = &Test::from_options(
         TestOptions {
-            num_frames: Some(25),
+            num_ticks: Some(25),
             output_path: "output.full_gc.txt".into(),
             ..Default::default()
         },

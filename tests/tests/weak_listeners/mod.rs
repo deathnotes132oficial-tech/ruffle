@@ -15,7 +15,7 @@ pub fn dead_weak_listeners_are_pruned_on_dispatch(
 ) -> Result<(), libtest_mimic::Failed> {
     let test = &Test::from_options(
         TestOptions {
-            num_frames: Some(45),
+            num_ticks: Some(45),
             output_path: "output.txt".into(),
             ..Default::default()
         },

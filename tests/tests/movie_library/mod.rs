@@ -50,7 +50,7 @@ pub fn loader_unload_releases_library(
 ) -> Result<(), libtest_mimic::Failed> {
     let test = &Test::from_options(
         TestOptions {
-            num_frames: Some(150),
+            num_ticks: Some(150),
             output_path: "output.txt".into(),
             ..Default::default()
         },
@@ -103,7 +103,7 @@ fn run_linked_class_test(
 ) -> Result<(), libtest_mimic::Failed> {
     let test = &Test::from_options(
         TestOptions {
-            num_frames: Some(240),
+            num_ticks: Some(240),
             output_path: "output.txt".into(),
             ..Default::default()
         },
@@ -211,7 +211,7 @@ pub fn loader_unload_unregisters_sounds(
 ) -> Result<(), libtest_mimic::Failed> {
     let test = &Test::from_options(
         TestOptions {
-            num_frames: Some(150),
+            num_ticks: Some(150),
             output_path: "output.txt".into(),
             ..Default::default()
         },
@@ -268,7 +268,7 @@ pub fn requested_gc_is_postponed_not_dropped(
 ) -> Result<(), libtest_mimic::Failed> {
     let test = &Test::from_options(
         TestOptions {
-            num_frames: Some(45),
+            num_ticks: Some(45),
             output_path: "output.txt".into(),
             ..Default::default()
         },
@@ -383,9 +383,9 @@ fn on_mixer_and_null_audio(
     let dir = VfsPath::new(PhysicalFS::new(
         "tests/swfs/avm2/loader_unload_keeps_imported_sounds/",
     ));
-    let mixer = TestOptions::read(&dir.join("test.toml")?)?;
+    let mixer = TestOptions::read_with_subtests(&dir.join("test.toml")?)?.remove(0);
     let null = TestOptions {
-        num_frames: mixer.num_frames,
+        num_ticks: mixer.num_ticks,
         output_path: "output.txt".into(),
         ..Default::default()
     };
@@ -432,7 +432,7 @@ pub fn settled_loads_leave_the_load_manager(
     let dir = VfsPath::new(PhysicalFS::new(
         "tests/swfs/avm2/loader_cancel_in_handlers/",
     ));
-    let options = TestOptions::read(&dir.join("test.toml")?)?;
+    let options = TestOptions::read_with_subtests(&dir.join("test.toml")?)?.remove(0);
     let test = &Test::from_options(options, dir, "loader_cancel_in_handlers".to_string())?;
 
     let mut runner = test.create_test_runner(environment)?;
@@ -460,7 +460,7 @@ fn leaves_nothing_behind(
     name: &str,
 ) -> Result<(), libtest_mimic::Failed> {
     let dir = VfsPath::new(PhysicalFS::new(format!("tests/swfs/avm2/{name}/")));
-    let options = TestOptions::read(&dir.join("test.toml")?)?;
+    let options = TestOptions::read_with_subtests(&dir.join("test.toml")?)?.remove(0);
     let test = &Test::from_options(options, dir, name.to_string())?;
 
     let mut runner = test.create_test_runner(environment)?;

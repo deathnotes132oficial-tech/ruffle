@@ -2,6 +2,16 @@
 //!
 //! Trace output can be compared with correct output from the official Flash Player.
 
+use crate::logs::{cancelled_uncaught_errors_are_logged, loader_cancellations_are_not_errors};
+use crate::movie_library::{
+    loader_unload_releases_library, loader_unload_unregisters_sounds, released_class_frees_library,
+    released_importer_keeps_imported_sound, requested_gc_is_postponed_not_dropped,
+    retained_class_keeps_library, settled_loads_leave_the_load_manager, unloading_cancels_loads,
+    unloading_drops_queued_sounds, unloading_itself_releases_library,
+    unregistered_sound_fails_to_start,
+};
+use crate::weak_dictionary::weak_keys_are_collected;
+use crate::weak_listeners::dead_weak_listeners_are_pruned_on_dispatch;
 use crate::environment::NativeEnvironment;
 use crate::external_interface::tests::{external_interface_avm1, external_interface_avm2};
 use anyhow::Context;
@@ -18,6 +28,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::sleep;
 
+mod logs;
+mod movie_library;
+mod weak_dictionary;
+mod weak_listeners;
 mod environment;
 mod external_interface;
 
@@ -70,6 +84,89 @@ fn main() {
 
     let mut runner = FsTestsRunner::new();
     let is_listing_only = Arguments::from_args().list;
+
+    let env_clone = env.clone();
+    runner.with_additional_test(Trial::test("loader_unload_releases_library", move || {
+        loader_unload_releases_library(&*env_clone)
+    }));
+
+    let env_clone = env.clone();
+    runner.with_additional_test(Trial::test(
+        "loader_cancellations_are_not_errors",
+        move || loader_cancellations_are_not_errors(&*env_clone),
+    ));
+
+    let env_clone = env.clone();
+    runner.with_additional_test(Trial::test(
+        "cancelled_uncaught_errors_are_logged",
+        move || cancelled_uncaught_errors_are_logged(&*env_clone),
+    ));
+
+    let env_clone = env.clone();
+    runner.with_additional_test(Trial::test("loader_unload_unregisters_sounds", move || {
+        loader_unload_unregisters_sounds(&*env_clone)
+    }));
+
+    let env_clone = env.clone();
+    runner.with_additional_test(Trial::test(
+        "requested_gc_is_postponed_not_dropped",
+        move || requested_gc_is_postponed_not_dropped(&*env_clone),
+    ));
+
+    let env_clone = env.clone();
+    runner.with_additional_test(Trial::test(
+        "released_importer_keeps_imported_sound",
+        move || released_importer_keeps_imported_sound(&*env_clone),
+    ));
+
+    let env_clone = env.clone();
+    runner.with_additional_test(Trial::test(
+        "unregistered_sound_fails_to_start",
+        move || unregistered_sound_fails_to_start(&*env_clone),
+    ));
+
+    let env_clone = env.clone();
+    runner.with_additional_test(Trial::test(
+        "settled_loads_leave_the_load_manager",
+        move || settled_loads_leave_the_load_manager(&*env_clone),
+    ));
+
+    let env_clone = env.clone();
+    runner.with_additional_test(Trial::test("unloading_cancels_loads", move || {
+        unloading_cancels_loads(&*env_clone)
+    }));
+
+    let env_clone = env.clone();
+    runner.with_additional_test(Trial::test(
+        "unloading_itself_releases_library",
+        move || unloading_itself_releases_library(&*env_clone),
+    ));
+
+    let env_clone = env.clone();
+    runner.with_additional_test(Trial::test("unloading_drops_queued_sounds", move || {
+        unloading_drops_queued_sounds(&*env_clone)
+    }));
+
+    let env_clone = env.clone();
+    runner.with_additional_test(Trial::test("retained_class_keeps_library", move || {
+        retained_class_keeps_library(&*env_clone)
+    }));
+
+    let env_clone = env.clone();
+    runner.with_additional_test(Trial::test("released_class_frees_library", move || {
+        released_class_frees_library(&*env_clone)
+    }));
+
+    let env_clone = env.clone();
+    runner.with_additional_test(Trial::test(
+        "dead_weak_listeners_are_pruned_on_dispatch",
+        move || dead_weak_listeners_are_pruned_on_dispatch(&*env_clone),
+    ));
+
+    let env_clone = env.clone();
+    runner.with_additional_test(Trial::test("weak_keys_are_collected", move || {
+        weak_keys_are_collected(&*env_clone)
+    }));
 
     let env_clone = env.clone();
     runner

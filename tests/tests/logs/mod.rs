@@ -45,7 +45,7 @@ fn run_logged(
     tracing::subscriber::with_default(subscriber, || -> Result<(), libtest_mimic::Failed> {
         for &name in tests {
             let dir = VfsPath::new(PhysicalFS::new(format!("tests/swfs/avm2/{name}/")));
-            let options = TestOptions::read(&dir.join("test.toml")?)?;
+            let options = TestOptions::read_with_subtests(&dir.join("test.toml")?)?.remove(0);
             let test = &Test::from_options(options, dir, name.to_string())?;
             let mut runner = test.create_test_runner(environment)?;
             loop {
